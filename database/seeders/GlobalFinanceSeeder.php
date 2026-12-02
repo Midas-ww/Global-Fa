@@ -174,6 +174,19 @@ class GlobalFinanceSeeder extends Seeder
             ]
         );
 
+        $buDkk = GlobalBusinessUnit::updateOrCreate(
+            ['code' => 'dkk'],
+            [
+                'name' => 'Café DKK',
+                'description' => 'PT Mekar Jetayu Auto Boga - Operasional Café DKK (Kitchen, Bar & Gelato).',
+                'icon' => 'utensils',
+                'color' => '#BE185D',
+                'data_source' => 'excel',
+                'sort_order' => 13,
+                'is_active' => true,
+            ]
+        );
+
         // 2. Entities
         $fmcgEntities = [
             ['code' => 'BMG', 'name' => 'Depo Banyumas (BMG)', 'location' => 'Banyumas'],
@@ -297,6 +310,16 @@ class GlobalFinanceSeeder extends Seeder
                 'business_unit_id' => $buOnBold->id,
                 'name' => 'Mjm Rokok Tegal',
                 'location' => 'Tegal',
+                'sort_order' => 1,
+                'is_active' => true,
+            ]
+        );
+
+        GlobalEntity::updateOrCreate(
+            ['code' => 'DKK'],
+            [
+                'business_unit_id' => $buDkk->id,
+                'name' => 'Café DKK (PT Mekar Jetayu Auto Boga)',
                 'sort_order' => 1,
                 'is_active' => true,
             ]

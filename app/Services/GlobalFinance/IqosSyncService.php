@@ -5,6 +5,7 @@ namespace App\Services\GlobalFinance;
 use App\Models\GlobalFinancialRecord;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 
 class IqosSyncService
 {
@@ -15,25 +16,48 @@ class IqosSyncService
      */
     public function sync(?string $targetPeriod = null): array
     {
-        $query = DB::connection('mysql_iqos')
-            ->table('iqos_monthly_reports')
-            ->orderBy('period');
+        $source = 'database';
+        $apiReports = $this->fetchReportsViaApi($targetPeriod);
 
-        if ($targetPeriod) {
-            $query->where('period', $targetPeriod);
-        }
+        if ($apiReports !== null) {
+            $reports = $apiReports;
+            $source = 'api';
+        } else {
+            $query = DB::connection('mysql_iqos')
+                ->table('iqos_monthly_reports')
+                ->orderBy('period');
 
-        $reports = $query->get()->all();
+            if ($targetPeriod) {
+                $query->where('period', $targetPeriod);
+            }
 
-        // Sertakan periode berjalan (live unfinalized) dari SIR-IQOS jika belum tercatat di iqos_monthly_reports
-        $existingPeriods = array_map(fn ($r) => $r->period, $reports);
-        $candidatePeriods = $targetPeriod ? [$targetPeriod] : ['2026-09', '2026-10', '2026-11'];
+            $reports = $query->get()->all();
 
-        foreach ($candidatePeriods as $cp) {
-            if (! in_array($cp, $existingPeriods)) {
-                $liveRep = $this->fetchLiveReport($cp);
-                if ($liveRep) {
-                    $reports[] = $liveRep;
+            // Sertakan periode berjalan (live unfinalized) dari SIR-IQOS jika belum tercatat final di iqos_monthly_reports
+            $finalizedPeriods = [];
+            $draftMap = [];
+            foreach ($reports as $idx => $rep) {
+                if ($rep->is_finalized ?? false) {
+                    $finalizedPeriods[] = $rep->period;
+                } else {
+                    $draftMap[$rep->period] = $idx;
+                }
+            }
+
+            $candidatePeriods = $targetPeriod
+                ? [$targetPeriod]
+                : $this->buildRunningCandidatePeriods();
+
+            foreach ($candidatePeriods as $cp) {
+                if (! in_array($cp, $finalizedPeriods, true)) {
+                    $liveRep = $this->fetchLiveReport($cp);
+                    if ($liveRep) {
+                        if (isset($draftMap[$cp])) {
+                            $reports[$draftMap[$cp]] = $liveRep;
+                        } else {
+                            $reports[] = $liveRep;
+                        }
+                    }
                 }
             }
         }
@@ -174,7 +198,7 @@ class IqosSyncService
                         'category' => 'other_income',
                         'sub_category' => 'principal_support',
                         'account_code' => '90'.str_pad((string) ($idx + 1), 2, '0', STR_PAD_LEFT),
-                        'account_name' => $incArr['name'] ?? 'Pendapatan Program Principal',
+                        'account_name' => $incArr['name'] ?? $incArr['title'] ?? 'Pendapatan Program Principal',
                         'amount' => (float) $incArr['amount'],
                         'status' => $status,
                         'source_type' => 'database_sync',
@@ -537,9 +561,66 @@ class IqosSyncService
         return [
             'success' => true,
             'business_unit' => 'iqos',
+            'source' => $source,
             'synced_periods' => $periods,
             'count' => $syncedCount,
         ];
+    }
+
+    /**
+     * Ambil seluruh laporan P&L & Neraca langsung dari endpoint API SIR-IQOS jika IQOS_APP_URL dikonfigurasi.
+     *
+     * @return array<int, object>|null
+     */
+    protected function fetchReportsViaApi(?string $targetPeriod = null): ?array
+    {
+        $baseUrl = rtrim((string) (config('services.iqos.url') ?? ''), '/');
+        if ($baseUrl === '') {
+            return null;
+        }
+
+        $token = (string) (config('services.iqos.token') ?? '');
+        $timeout = max(5, (int) config('services.iqos.timeout', 60));
+        $query = $targetPeriod ? ['period' => $targetPeriod] : [];
+
+        $request = Http::acceptJson()->timeout($timeout);
+        if ($token !== '') {
+            $request = $request->withToken($token);
+        }
+
+        $response = $request->get("{$baseUrl}/api/global-fa/reports", $query);
+
+        if (! $response->successful()) {
+            throw new \RuntimeException(
+                "Gagal sinkronisasi via API SIR-IQOS (HTTP {$response->status()}): ".$response->body()
+            );
+        }
+
+        $json = $response->json();
+        if (! is_array($json) || ! isset($json['reports']) || ! is_array($json['reports'])) {
+            throw new \RuntimeException('Respons API SIR-IQOS tidak valid (key "reports" tidak ditemukan).');
+        }
+
+        return array_map(fn (array $item): object => (object) $item, $json['reports']);
+    }
+
+    /**
+     * Bangun daftar bulan kandidat dari 2026-09 hingga bulan berjalan sekarang (mode fallback DB).
+     *
+     * @return array<int, string>
+     */
+    protected function buildRunningCandidatePeriods(): array
+    {
+        $cursor = Carbon::createFromFormat('Y-m', '2026-09')->startOfMonth();
+        $end = now()->startOfMonth();
+        $periods = [];
+
+        while ($cursor->lte($end)) {
+            $periods[] = $cursor->format('Y-m');
+            $cursor->addMonth();
+        }
+
+        return $periods !== [] ? $periods : [now()->format('Y-m')];
     }
 
     /**

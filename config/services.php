@@ -44,4 +44,10 @@ return [
         'secret' => env('SSO_SECRET', 'mekarjaya_sso_secret'),
     ],
 
+    'iqos' => [
+        'url' => env('IQOS_APP_URL'),
+        'token' => env('GLOBAL_FA_API_TOKEN') ?: env('SSO_SECRET'),
+        'timeout' => (int) env('IQOS_API_TIMEOUT', 60),
+    ],
+
 ];

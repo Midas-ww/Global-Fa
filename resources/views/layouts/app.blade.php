@@ -168,6 +168,9 @@
             ? strtoupper(substr($nameParts[0], 0, 1) . substr($nameParts[1], 0, 1))
             : strtoupper(substr($userName, 0, 2));
         $userRole = auth()->user()->role ?? 'HOLDING FINANCE';
+        $sidebarItemBase = 'sidebar-item flex items-center text-xs transition-all duration-300 ease-in-out group relative cursor-pointer rounded-tl-[1.2rem] rounded-br-[1.2rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1.2rem] hover:rounded-bl-[1.2rem] hover:rounded-tl-none hover:rounded-br-none w-full px-3.5 py-2.5 justify-start gap-3';
+        $sidebarActiveClass = 'bg-[#ca8a04] text-white shadow-xs font-bold';
+        $sidebarInactiveClass = 'text-slate-600 hover:bg-amber-50/80 hover:text-[#ca8a04] font-semibold';
     @endphp
 
     <!-- MOBILE OVERLAY BACKDROP -->
@@ -230,8 +233,8 @@
                         <!-- Overview Link (Persis Dashboard Icon ala SPBU & IQOS) -->
                         <a href="{{ route('finance.dashboard') }}"
                            title="Overview"
-                           class="sidebar-item flex items-center text-xs transition-all duration-300 ease-in-out group relative cursor-pointer rounded-tl-[1.2rem] rounded-br-[1.2rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1.2rem] hover:rounded-bl-[1.2rem] hover:rounded-tl-none hover:rounded-br-none {{ request()->routeIs('finance.dashboard') ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] font-bold shadow-2xs' : 'text-slate-600 hover:bg-[#fef9c3] hover:text-[#713f12] font-semibold' }} w-full px-3.5 py-2.5 justify-start gap-3">
-                            <svg class="w-5 h-5 shrink-0 {{ request()->routeIs('finance.dashboard') ? 'text-[#ca8a04]' : 'text-slate-500 group-hover:text-[#ca8a04]' }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                           class="{{ $sidebarItemBase }} {{ request()->routeIs('finance.dashboard') ? $sidebarActiveClass : $sidebarInactiveClass }}">
+                            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <rect width="7" height="9" x="3" y="3" rx="1" />
                                 <rect width="7" height="5" x="14" y="3" rx="1" />
                                 <rect width="7" height="9" x="14" y="12" rx="1" />
@@ -243,8 +246,8 @@
                         <!-- Laba Rugi (P&L) Link (Persis PNL Chart Icon ala SPBU & IQOS) -->
                         <a href="{{ route('finance.pnl') }}"
                            title="Laba Rugi (P&L)"
-                           class="sidebar-item flex items-center text-xs transition-all duration-300 ease-in-out group relative cursor-pointer rounded-tl-[1.2rem] rounded-br-[1.2rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1.2rem] hover:rounded-bl-[1.2rem] hover:rounded-tl-none hover:rounded-br-none {{ request()->routeIs('finance.pnl') ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] font-bold shadow-2xs' : 'text-slate-600 hover:bg-[#fef9c3] hover:text-[#713f12] font-semibold' }} w-full px-3.5 py-2.5 justify-start gap-3">
-                            <svg class="w-5 h-5 shrink-0 {{ request()->routeIs('finance.pnl') ? 'text-[#ca8a04]' : 'text-slate-500 group-hover:text-[#ca8a04]' }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                           class="{{ $sidebarItemBase }} {{ request()->routeIs('finance.pnl') ? $sidebarActiveClass : $sidebarInactiveClass }}">
+                            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <path d="M3 17l6-6 4 3 8-9" />
                                 <circle cx="3" cy="17" r="1" />
                                 <circle cx="9" cy="11" r="1" />
@@ -257,8 +260,8 @@
                         <!-- Neraca Keuangan (Balance Sheet) Link (Persis Balance Scale ala SPBU & IQOS) -->
                         <a href="{{ route('finance.balance-sheet') }}"
                            title="Neraca Keuangan"
-                           class="sidebar-item flex items-center text-xs transition-all duration-300 ease-in-out group relative cursor-pointer rounded-tl-[1.2rem] rounded-br-[1.2rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1.2rem] hover:rounded-bl-[1.2rem] hover:rounded-tl-none hover:rounded-br-none {{ request()->routeIs('finance.balance-sheet') ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] font-bold shadow-2xs' : 'text-slate-600 hover:bg-[#fef9c3] hover:text-[#713f12] font-semibold' }} w-full px-3.5 py-2.5 justify-start gap-3">
-                            <svg class="w-5 h-5 shrink-0 {{ request()->routeIs('finance.balance-sheet') ? 'text-[#ca8a04]' : 'text-slate-500 group-hover:text-[#ca8a04]' }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                           class="{{ $sidebarItemBase }} {{ request()->routeIs('finance.balance-sheet') ? $sidebarActiveClass : $sidebarInactiveClass }}">
+                            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <path d="M12 3v18" />
                                 <path d="M3 7h18" />
                                 <path d="M3 7l-2 5h7L6 7" />
@@ -280,8 +283,8 @@
                         <!-- Riwayat & Import Data Link (Persis IQOS) -->
                         <a href="{{ route('finance.sync') }}"
                            title="Riwayat & Import Data"
-                           class="sidebar-item flex items-center text-xs transition-all duration-300 ease-in-out group relative cursor-pointer rounded-tl-[1.2rem] rounded-br-[1.2rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1.2rem] hover:rounded-bl-[1.2rem] hover:rounded-tl-none hover:rounded-br-none {{ request()->routeIs('finance.sync') ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] font-bold shadow-2xs' : 'text-slate-600 hover:bg-[#fef9c3] hover:text-[#713f12] font-semibold' }} w-full px-3.5 py-2.5 justify-start gap-3">
-                            <svg class="w-5 h-5 shrink-0 {{ request()->routeIs('finance.sync') ? 'text-[#ca8a04]' : 'text-slate-500 group-hover:text-[#ca8a04]' }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                           class="{{ $sidebarItemBase }} {{ request()->routeIs('finance.sync') ? $sidebarActiveClass : $sidebarInactiveClass }}">
+                            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
                                 <path d="M21 3v5h-5" />
                                 <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
@@ -300,8 +303,8 @@
                     <nav class="space-y-1.5">
                         <a href="{{ route('finance.master.units') }}"
                            title="Master Unit Bisnis"
-                           class="sidebar-item flex items-center text-xs transition-all duration-300 ease-in-out group relative cursor-pointer rounded-tl-[1.2rem] rounded-br-[1.2rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1.2rem] hover:rounded-bl-[1.2rem] hover:rounded-tl-none hover:rounded-br-none {{ request()->routeIs('finance.master.*') ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] font-bold shadow-2xs' : 'text-slate-600 hover:bg-[#fef9c3] hover:text-[#713f12] font-semibold' }} w-full px-3.5 py-2.5 justify-start gap-3">
-                            <svg class="w-5 h-5 shrink-0 {{ request()->routeIs('finance.master.*') ? 'text-[#ca8a04]' : 'text-slate-500 group-hover:text-[#ca8a04]' }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                           class="{{ $sidebarItemBase }} {{ request()->routeIs('finance.master.*') ? $sidebarActiveClass : $sidebarInactiveClass }}">
+                            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <rect width="16" height="20" x="4" y="2" rx="2" />
                                 <path d="M9 22v-4h6v4" />
                                 <path d="M8 6h.01" />
@@ -368,7 +371,7 @@
 
             <form action="{{ route('logout') }}" method="POST" class="sidebar-label">
                 @csrf
-                <button type="submit" class="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer shrink-0" title="Keluar ke SuperApp">
+                <button type="submit" class="p-1.5 text-slate-400 hover:text-[#ca8a04] hover:bg-amber-50 rounded-lg transition-colors cursor-pointer shrink-0" title="Keluar ke SuperApp">
                     <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
                         <polyline points="16 17 21 12 16 7" />
@@ -697,8 +700,8 @@
             document.querySelectorAll('.sidebar-search-box').forEach(el => el.classList.add('hidden'));
             document.querySelectorAll('.sidebar-collapsed-search').forEach(el => el.classList.remove('hidden'));
             document.querySelectorAll('.sidebar-item').forEach(el => {
-                el.classList.remove('w-full', 'px-3.5', 'justify-start', 'gap-3');
-                el.classList.add('w-10', 'h-10', 'mx-auto', 'justify-center', 'p-0');
+                el.classList.remove('w-full', 'px-3.5', 'py-2.5', 'justify-start', 'gap-3');
+                el.classList.add('w-10', 'h-10', 'mx-auto', 'justify-center');
             });
             const footer = document.querySelector('.sidebar-footer');
             if (footer) {
@@ -722,8 +725,8 @@
             document.querySelectorAll('.sidebar-search-box').forEach(el => el.classList.remove('hidden'));
             document.querySelectorAll('.sidebar-collapsed-search').forEach(el => el.classList.add('hidden'));
             document.querySelectorAll('.sidebar-item').forEach(el => {
-                el.classList.remove('w-10', 'h-10', 'mx-auto', 'justify-center', 'p-0');
-                el.classList.add('w-full', 'px-3.5', 'justify-start', 'gap-3');
+                el.classList.remove('w-10', 'h-10', 'mx-auto', 'justify-center');
+                el.classList.add('w-full', 'px-3.5', 'py-2.5', 'justify-start', 'gap-3');
             });
             const footer = document.querySelector('.sidebar-footer');
             if (footer) {

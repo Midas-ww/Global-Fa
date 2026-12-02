@@ -8,6 +8,7 @@ use App\Models\GlobalFinancialRecord;
 use App\Models\GlobalIngestionLog;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use PhpOffice\PhpSpreadsheet\Cell\Cell;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
@@ -86,6 +87,9 @@ class ExcelIngestionService
 
         // Fast probe: baca hanya sheet pertama baris 1-6
         $reader->setReadDataOnly(true);
+        if ($sheetNames !== [] && method_exists($reader, 'setLoadSheetsOnly')) {
+            $reader->setLoadSheetsOnly([$sheetNames[0]]);
+        }
         $spreadsheet = $reader->load($filePath);
         $firstSheet = $spreadsheet->getSheet(0);
 
@@ -98,8 +102,8 @@ class ExcelIngestionService
                 }
             }
         }
-        $upperHeader = strtoupper($headerText);
-        $upperSheets = array_map('strtoupper', $sheetNames);
+        $upperHeader = mb_strtoupper($headerText, 'UTF-8');
+        $upperSheets = array_map(fn (string $s): string => mb_strtoupper($s, 'UTF-8'), $sheetNames);
 
         // 0. Deteksi Template Universal Holding
         if (
@@ -197,6 +201,27 @@ class ExcelIngestionService
                     'sheets' => $sheetNames,
                 ];
             }
+        }
+
+        // 0c. Deteksi Café DKK (PT Mekar Jetayu Auto Boga - PNL & Neraca)
+        $isDkkBrand = str_contains($upperHeader, 'CAFÉ DKK')
+            || str_contains($upperHeader, 'CAFE DKK')
+            || str_contains($upperHeader, 'MEKAR JETAYU AUTO BOGA');
+
+        if ($isDkkBrand) {
+            if (in_array('NERACA', $upperSheets, true) || str_contains($upperHeader, 'NERACA') || str_contains($upperHeader, 'AKTIVA')) {
+                return [
+                    'type' => 'dkk_bs',
+                    'label' => 'Café DKK — Neraca (Balance Sheet)',
+                    'sheets' => $sheetNames,
+                ];
+            }
+
+            return [
+                'type' => 'dkk_pnl',
+                'label' => 'Café DKK — Laba Rugi (PNL)',
+                'sheets' => $sheetNames,
+            ];
         }
 
         // 1. Deteksi Xtrans (PT Mekar Jaya Xtrans Jaya)
@@ -364,6 +389,10 @@ class ExcelIngestionService
             return;
         }
 
+        if (in_array($detected['type'], ['dkk_pnl', 'dkk_bs'], true) && $selectedType === 'dkk') {
+            return;
+        }
+
         if ($selectedType === 'ferdinand_satu_pintu') {
             $ferdinandAllowed = ['unified_multi_unit', 'universal_template', 'fmcg', 'fmcg_bs', 'aqua', 'mjs_summary', 'xtrans', 'mjsm_ccod', 'ccod'];
             if (in_array($detected['type'], $ferdinandAllowed, true)) {
@@ -383,6 +412,7 @@ class ExcelIngestionService
             'kandang' => 'Kandang (PT Mekar Jaya Kurnia Bersama)',
             'mohala_sangria' => 'Satu Pintu Viona — Mohala Bakery x Sangria Resto',
             'ferdinand_satu_pintu' => 'Satu Pintu Ferdinand Winoto (Unilever, AQUA, Xtrans, ABC, CCOD)',
+            'dkk' => 'Café DKK (PT Mekar Jetayu Auto Boga)',
             default => strtoupper($selectedType),
         };
 
@@ -472,6 +502,7 @@ class ExcelIngestionService
                 || ($detectedType === 'mjsm_ccod' && in_array($targetType, ['abc', 'ccod'], true))
                 || (in_array($detectedType, ['mohala_pnl', 'mohala_bs'], true) && $targetType === 'mohala')
                 || (in_array($detectedType, ['sangria_pnl', 'sangria_bs'], true) && $targetType === 'sangria')
+                || (in_array($detectedType, ['dkk_pnl', 'dkk_bs'], true) && $targetType === 'dkk')
             ))
             || (in_array($detectedType, ['mohala_pnl', 'mohala_bs', 'sangria_pnl', 'sangria_bs'], true) && $targetType === 'mohala_sangria'));
         $matchError = null;
@@ -539,6 +570,15 @@ class ExcelIngestionService
         try {
             $reader = IOFactory::createReaderForFile($filePath);
             $reader->setReadDataOnly(true);
+            if ($type === 'dkk_bs' && method_exists($reader, 'setLoadSheetsOnly')) {
+                $neracaSheets = array_values(array_filter(
+                    $sheets,
+                    fn (string $s): bool => strtoupper($s) === 'NERACA'
+                ));
+                if ($neracaSheets !== []) {
+                    $reader->setLoadSheetsOnly($neracaSheets);
+                }
+            }
             $spreadsheet = $reader->load($filePath);
             $upperSheets = array_map('strtoupper', $sheets);
 
@@ -812,39 +852,24 @@ class ExcelIngestionService
                     $estimatedRecords = 3700;
                 }
             }
-            // Kasus 3b: Format Horizontal P&L / Multi-Sheet Neraca Mohala Bakery & Sangria Resto
-            elseif (in_array($type, ['mohala_pnl', 'sangria_pnl'], true)) {
-                $unitCode = $type === 'mohala_pnl' ? 'mohala' : 'sangria';
-                $parsed = $this->parseSangriaMohalaPnlSpreadsheet($spreadsheet, $unitCode);
+            // Kasus 3b: Format Horizontal P&L / Multi-Sheet Neraca Mohala Bakery, Sangria Resto, & Café DKK
+            elseif (in_array($type, ['mohala_pnl', 'sangria_pnl', 'mohala_bs', 'sangria_bs', 'dkk_pnl', 'dkk_bs'], true)) {
+                $parsed = match ($type) {
+                    'mohala_pnl' => $this->parseSangriaMohalaPnlSpreadsheet($spreadsheet, 'mohala'),
+                    'sangria_pnl' => $this->parseSangriaMohalaPnlSpreadsheet($spreadsheet, 'sangria'),
+                    'mohala_bs' => $this->parseSangriaMohalaBalanceSheetSpreadsheet($spreadsheet, 'mohala'),
+                    'sangria_bs' => $this->parseSangriaMohalaBalanceSheetSpreadsheet($spreadsheet, 'sangria'),
+                    'dkk_pnl' => $this->parseDkkPnlSpreadsheet($spreadsheet),
+                    'dkk_bs' => $this->parseDkkBalanceSheetSpreadsheet($spreadsheet),
+                };
+                $sumCategory = str_ends_with($type, '_bs') ? 'asset' : 'revenue';
                 $periods = $parsed['periods'];
                 $latestPeriod = $periods !== [] ? max($periods) : null;
                 $estimatedRecords = count($parsed['records']);
 
                 foreach ($parsed['records'] as $rec) {
                     if ($rec['period'] === $latestPeriod) {
-                        if ($rec['category'] === 'revenue') {
-                            $totalRevenueLatest += (float) $rec['amount'];
-                        }
-                        if (count($sampleRows) < 5) {
-                            $sampleRows[] = [
-                                'category' => strtoupper($rec['category']),
-                                'code' => $rec['account_code'],
-                                'name' => $rec['account_name'],
-                                'amount' => (float) $rec['amount'],
-                            ];
-                        }
-                    }
-                }
-            } elseif (in_array($type, ['mohala_bs', 'sangria_bs'], true)) {
-                $unitCode = $type === 'mohala_bs' ? 'mohala' : 'sangria';
-                $parsed = $this->parseSangriaMohalaBalanceSheetSpreadsheet($spreadsheet, $unitCode);
-                $periods = $parsed['periods'];
-                $latestPeriod = $periods !== [] ? max($periods) : null;
-                $estimatedRecords = count($parsed['records']);
-
-                foreach ($parsed['records'] as $rec) {
-                    if ($rec['period'] === $latestPeriod) {
-                        if ($rec['category'] === 'asset') {
+                        if ($rec['category'] === $sumCategory) {
                             $totalRevenueLatest += (float) $rec['amount'];
                         }
                         if (count($sampleRows) < 5) {
@@ -3982,7 +4007,7 @@ class ExcelIngestionService
     }
 
     /**
-     * Parse label bulan-tahun berbahasa Indonesia/Inggris (contoh: "JANUARI 2026", "OKT 26") ke YYYY-MM-01.
+     * Parse label bulan-tahun berbahasa Indonesia/Inggris (contoh: "JANUARI 2026", "OKT 26", "Per 30 SEPTEMBER2020", "JULI'26") ke YYYY-MM-01.
      */
     public function parseIndonesianMonthYearLabel(string $text): ?string
     {
@@ -4001,12 +4026,15 @@ class ExcelIngestionService
             'DESEMBER' => '12', 'DECEMBER' => '12', 'DES' => '12', 'DEC' => '12',
         ];
 
-        if (preg_match('/\b([A-Z]+)\s+(\d{2,4})\b/i', trim($text), $matches)) {
-            $month = $map[strtoupper($matches[1])] ?? null;
-            if ($month !== null) {
-                $year = strlen($matches[2]) === 2 ? '20'.$matches[2] : $matches[2];
+        $normalized = str_replace(["'", '’'], ' ', trim($text));
+        if (preg_match_all('/\b([A-Z]+)\s*(\d{2,4})\b/i', $normalized, $allMatches, PREG_SET_ORDER)) {
+            foreach ($allMatches as $matches) {
+                $month = $map[strtoupper($matches[1])] ?? null;
+                if ($month !== null) {
+                    $year = strlen($matches[2]) === 2 ? '20'.$matches[2] : $matches[2];
 
-                return "{$year}-{$month}-01";
+                    return "{$year}-{$month}-01";
+                }
             }
         }
 
@@ -4235,9 +4263,9 @@ class ExcelIngestionService
     }
 
     /**
-     * Metadata entitas dan unit untuk Mohala Bakery & Sangria Resto.
+     * Metadata entitas dan unit untuk Mohala Bakery, Sangria Resto, & Café DKK.
      *
-     * @return array{unit_name: string, entity_code: string, entity_name: string, icon: string, color: string, sort_order: int}
+     * @return array{unit_name: string, entity_code: string, entity_name: string, icon: string, color: string, sort_order: int, description?: string}
      */
     protected function getSangriaMohalaMeta(string $unitCode): array
     {
@@ -4252,6 +4280,18 @@ class ExcelIngestionService
             ];
         }
 
+        if ($unitCode === 'dkk') {
+            return [
+                'unit_name' => 'Café DKK',
+                'entity_code' => 'DKK',
+                'entity_name' => 'Café DKK (PT Mekar Jetayu Auto Boga)',
+                'description' => 'PT Mekar Jetayu Auto Boga - Operasional Café DKK (Kitchen, Bar & Gelato).',
+                'icon' => 'utensils',
+                'color' => '#BE185D',
+                'sort_order' => 13,
+            ];
+        }
+
         return [
             'unit_name' => 'Sangria',
             'entity_code' => 'SANGRIA',
@@ -4259,6 +4299,339 @@ class ExcelIngestionService
             'icon' => 'coffee',
             'color' => '#9333EA',
             'sort_order' => 8,
+        ];
+    }
+
+    /**
+     * Ingest file Laporan Laba Rugi (P&L) bulanan per-sheet Café DKK (PNL_2026.xlsx).
+     *
+     * @return array<string, mixed>
+     */
+    public function ingestDkkPnlFile(string $filePath, ?string $filename = null): array
+    {
+        $this->ensureMemoryLimit();
+        $spreadsheet = IOFactory::load($filePath);
+        $parsed = $this->parseDkkPnlSpreadsheet($spreadsheet, $filename);
+
+        return $this->persistSangriaMohalaRecords($parsed, 'dkk', 'pnl');
+    }
+
+    /**
+     * Ingest file Laporan Neraca (Balance Sheet) multi-periode Café DKK (neraca_dkk.xlsx).
+     *
+     * @return array<string, mixed>
+     */
+    public function ingestDkkBalanceSheetFile(string $filePath, ?string $filename = null): array
+    {
+        $this->ensureMemoryLimit();
+        $reader = IOFactory::createReaderForFile($filePath);
+        $sheetNames = $reader->listWorksheetNames($filePath);
+        $neracaSheets = array_values(array_filter(
+            $sheetNames,
+            fn (string $s): bool => strtoupper($s) === 'NERACA'
+        ));
+        if ($neracaSheets !== [] && method_exists($reader, 'setLoadSheetsOnly')) {
+            $reader->setLoadSheetsOnly($neracaSheets);
+        }
+        $spreadsheet = $reader->load($filePath);
+        $parsed = $this->parseDkkBalanceSheetSpreadsheet($spreadsheet, $filename);
+
+        return $this->persistSangriaMohalaRecords($parsed, 'dkk', 'balance_sheet');
+    }
+
+    /**
+     * Baca nilai sel Excel secara aman dengan memprioritaskan cached value formula
+     * (menghindari kegagalan evaluasi referensi workbook eksternal).
+     */
+    protected function getSafeCalculatedValue(Cell $cell): mixed
+    {
+        $raw = $cell->getValue();
+        if (is_string($raw) && str_starts_with($raw, '=')) {
+            $old = $cell->getOldCalculatedValue();
+            if ($old !== null && $old !== '' && ! (is_string($old) && str_starts_with($old, '#'))) {
+                return $old;
+            }
+
+            try {
+                return $cell->getCalculatedValue();
+            } catch (\Throwable) {
+                return $old;
+            }
+        }
+
+        return $raw;
+    }
+
+    /**
+     * Ekstrak seluruh sheet P&L bulanan dari workbook Café DKK (PNL_2026.xlsx).
+     *
+     * @return array{periods: array<int, string>, records: array<int, array<string, mixed>>}
+     */
+    protected function parseDkkPnlSpreadsheet(Spreadsheet $spreadsheet, ?string $filename = null): array
+    {
+        $meta = $this->getSangriaMohalaMeta('dkk');
+        $now = now();
+        $sourceNote = $filename ?: "PNL {$meta['entity_name']}";
+        $recordsByPeriod = [];
+
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $a1 = strtoupper(trim((string) $sheet->getCell('A1')->getValue()));
+            $a2 = strtoupper(trim((string) $sheet->getCell('A2')->getValue()));
+            if ($a1 !== 'PNL' || (! str_contains($a2, 'DKK') && ! str_contains($a2, 'JETAYU'))) {
+                continue;
+            }
+
+            $a3 = $this->getSafeCalculatedValue($sheet->getCell('A3'));
+            $period = null;
+            if (is_numeric($a3) && (float) $a3 > 30000) {
+                $period = Carbon::instance(ExcelDate::excelToDateTimeObject((float) $a3))->startOfMonth()->format('Y-m-d');
+            } elseif (is_string($a3) && trim($a3) !== '') {
+                $period = $this->parseIndonesianMonthYearLabel($a3);
+            }
+            $period ??= $this->parseIndonesianMonthYearLabel($sheet->getTitle());
+
+            if ($period === null) {
+                continue;
+            }
+
+            $maxRow = min($sheet->getHighestRow(), 65);
+            $sheetRecords = [];
+            $inOpex = false;
+            $seenTotalBiaya = false;
+            $opexSeq = 1;
+            $otherIncomeSeq = 2;
+
+            $pushRow = function (string $category, string $subCategory, string $accountCode, string $accountName, float $amount) use (&$sheetRecords, $meta, $period, $sourceNote, $now): void {
+                $rounded = round($amount, 2);
+                if (abs($rounded) < 0.005) {
+                    return;
+                }
+
+                $sheetRecords[] = [
+                    'business_unit_code' => 'dkk',
+                    'entity_code' => $meta['entity_code'],
+                    'period' => $period,
+                    'report_type' => 'pnl',
+                    'category' => $category,
+                    'sub_category' => $subCategory,
+                    'account_code' => $accountCode,
+                    'account_name' => $accountName,
+                    'amount' => $rounded,
+                    'status' => 'final',
+                    'source_type' => 'excel_upload',
+                    'notes' => $sourceNote,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            };
+
+            for ($row = 5; $row <= $maxRow; $row++) {
+                $label = trim((string) $sheet->getCell("A{$row}")->getValue());
+                $upper = strtoupper($label);
+                if ($upper === '') {
+                    continue;
+                }
+
+                $valB = $this->getSafeCalculatedValue($sheet->getCell("B{$row}"));
+                $valC = $this->getSafeCalculatedValue($sheet->getCell("C{$row}"));
+                $valD = $this->getSafeCalculatedValue($sheet->getCell("D{$row}"));
+                $valE = $this->getSafeCalculatedValue($sheet->getCell("E{$row}"));
+                $valF = $this->getSafeCalculatedValue($sheet->getCell("F{$row}"));
+
+                $numB = is_numeric($valB) ? (float) $valB : 0.0;
+                $numC = is_numeric($valC) ? (float) $valC : 0.0;
+                $numD = is_numeric($valD) ? (float) $valD : 0.0;
+                $numE = is_numeric($valE) ? (float) $valE : 0.0;
+                $numF = is_numeric($valF) ? (float) $valF : 0.0;
+
+                if ($upper === 'OMSET') {
+                    if ((abs($numB) + abs($numC) + abs($numD)) > 0.005) {
+                        $pushRow('revenue', 'Pendapatan Usaha', '4001', 'Omset Kitchen', $numB);
+                        $pushRow('revenue', 'Pendapatan Usaha', '4002', 'Omset Bar', $numC);
+                        $pushRow('revenue', 'Pendapatan Usaha', '4003', 'Omset Gelato', $numD);
+                    } else {
+                        $pushRow('revenue', 'Pendapatan Usaha', '4001', 'Omset', $numE);
+                    }
+                } elseif ($upper === 'HPP') {
+                    if ((abs($numB) + abs($numC) + abs($numD)) > 0.005) {
+                        $pushRow('cogs', 'Harga Pokok Penjualan', '5001', 'HPP Kitchen', $numB);
+                        $pushRow('cogs', 'Harga Pokok Penjualan', '5002', 'HPP Bar', $numC);
+                        $pushRow('cogs', 'Harga Pokok Penjualan', '5003', 'HPP Gelato', $numD);
+                    } else {
+                        $hppAmount = (is_numeric($valF) && abs($numF) > abs($numE)) ? $numF : $numE;
+                        $pushRow('cogs', 'Harga Pokok Penjualan', '5001', 'HPP', $hppAmount);
+                    }
+                } elseif ($upper === 'BIAYA') {
+                    $inOpex = true;
+                } elseif ($upper === 'TOTAL BIAYA') {
+                    $inOpex = false;
+                    $seenTotalBiaya = true;
+                } elseif ($inOpex) {
+                    $accountCode = '6'.str_pad((string) $opexSeq++, 3, '0', STR_PAD_LEFT);
+                    $pushRow('opex', 'Biaya Operasional', $accountCode, $label, $numE);
+                } elseif (str_contains($upper, 'BIAYA PACKING')) {
+                    $pushRow('opex', 'Biaya Packing & Perlengkapan', '6090', $label, $numE);
+                } elseif (str_starts_with($upper, 'PENDAPATAN LAIN-LAIN')) {
+                    $pushRow('other_income', 'Pendapatan Lain-lain', '9001', 'Pendapatan Lain-lain', $numE);
+                } elseif (str_starts_with($upper, 'LABA BERSIH')) {
+                    break;
+                } elseif ($seenTotalBiaya && ! str_starts_with($upper, 'LABA') && is_numeric($valE)) {
+                    $accountCode = '9'.str_pad((string) $otherIncomeSeq++, 3, '0', STR_PAD_LEFT);
+                    $pushRow('other_income', 'Pendapatan & Koreksi Lain-lain', $accountCode, $label, $numE);
+                }
+            }
+
+            if ($sheetRecords !== []) {
+                $recordsByPeriod[$period] = $sheetRecords;
+            }
+        }
+
+        ksort($recordsByPeriod);
+        $records = [];
+        foreach ($recordsByPeriod as $items) {
+            foreach ($items as $item) {
+                $records[] = $item;
+            }
+        }
+
+        return [
+            'periods' => array_keys($recordsByPeriod),
+            'records' => $records,
+        ];
+    }
+
+    /**
+     * Ekstrak seluruh blok bulanan dari sheet Neraca vertikal Café DKK (neraca_dkk.xlsx).
+     *
+     * @return array{periods: array<int, string>, records: array<int, array<string, mixed>>}
+     */
+    protected function parseDkkBalanceSheetSpreadsheet(Spreadsheet $spreadsheet, ?string $filename = null): array
+    {
+        $sheet = $spreadsheet->getSheetByName('Neraca')
+            ?? $spreadsheet->getSheetByName('NERACA')
+            ?? $spreadsheet->getSheetByName('neraca')
+            ?? $spreadsheet->getSheet(0);
+
+        $meta = $this->getSangriaMohalaMeta('dkk');
+        $maxRow = $sheet->getHighestRow();
+        $now = now();
+        $sourceNote = $filename ?: "Neraca {$meta['entity_name']}";
+        $recordsByPeriod = [];
+
+        $row = 1;
+        while ($row <= $maxRow) {
+            $marker = strtoupper(trim((string) $sheet->getCell("A{$row}")->getValue()));
+            if ($marker !== 'NERACA') {
+                $row++;
+
+                continue;
+            }
+
+            $period = null;
+            for ($offset = 1; $offset <= 3 && ($row + $offset) <= $maxRow; $offset++) {
+                $headerStr = trim((string) $sheet->getCell('A'.($row + $offset))->getValue());
+                if ($headerStr !== '') {
+                    $period = $this->parseIndonesianMonthYearLabel($headerStr);
+                    if ($period !== null) {
+                        break;
+                    }
+                }
+            }
+
+            if ($period === null) {
+                $row++;
+
+                continue;
+            }
+
+            $blockRecords = [];
+            $assetSeq = 1;
+            $liabSeq = 1;
+            $equitySeq = 1;
+
+            $pushBsRow = function (string $category, string $subCategory, string $accountCode, string $accountName, float $amount) use (&$blockRecords, $meta, $period, $sourceNote, $now): void {
+                $rounded = round($amount, 2);
+                if (abs($rounded) < 0.005) {
+                    return;
+                }
+
+                $blockRecords[] = [
+                    'business_unit_code' => 'dkk',
+                    'entity_code' => $meta['entity_code'],
+                    'period' => $period,
+                    'report_type' => 'balance_sheet',
+                    'category' => $category,
+                    'sub_category' => $subCategory,
+                    'account_code' => $accountCode,
+                    'account_name' => $accountName,
+                    'amount' => $rounded,
+                    'status' => 'final',
+                    'source_type' => 'excel_upload',
+                    'notes' => $sourceNote,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            };
+
+            $r = $row + 3;
+            while ($r <= $maxRow) {
+                $assetName = trim((string) $sheet->getCell("A{$r}")->getValue());
+                $upperAsset = strtoupper($assetName);
+                $pasivaName = trim((string) $sheet->getCell("E{$r}")->getValue());
+                $upperPasiva = strtoupper($pasivaName);
+
+                if ($upperAsset === 'NERACA') {
+                    $r--;
+                    break;
+                }
+
+                if (str_contains($upperAsset, 'TOTAL AKTIVA') || str_contains($upperPasiva, 'TOTAL PASIVA')) {
+                    break;
+                }
+
+                $assetVal = $this->getSafeCalculatedValue($sheet->getCell("C{$r}"));
+                if ($assetName !== '' && $upperAsset !== 'AKTIVA' && ! str_contains($upperAsset, 'TOTAL') && is_numeric($assetVal)) {
+                    $code = '1'.str_pad((string) $assetSeq++, 3, '0', STR_PAD_LEFT);
+                    $pushBsRow('asset', 'Aktiva', $code, $assetName, (float) $assetVal);
+                }
+
+                $pasivaVal = $this->getSafeCalculatedValue($sheet->getCell("G{$r}"));
+                if ($pasivaName !== '' && $upperPasiva !== 'PASIVA' && ! str_contains($upperPasiva, 'TOTAL') && is_numeric($pasivaVal)) {
+                    $isEquity = $upperPasiva === 'MODAL'
+                        || str_starts_with($upperPasiva, 'LABA')
+                        || str_starts_with($upperPasiva, 'RUGI')
+                        || str_contains($upperPasiva, 'EKUITAS');
+
+                    if ($isEquity) {
+                        $code = '3'.str_pad((string) $equitySeq++, 3, '0', STR_PAD_LEFT);
+                        $pushBsRow('equity', 'Modal & Laba', $code, $pasivaName, (float) $pasivaVal);
+                    } else {
+                        $code = '2'.str_pad((string) $liabSeq++, 3, '0', STR_PAD_LEFT);
+                        $pushBsRow('liability', 'Kewajiban', $code, $pasivaName, (float) $pasivaVal);
+                    }
+                }
+
+                $r++;
+            }
+
+            if ($blockRecords !== []) {
+                $recordsByPeriod[$period] = $blockRecords;
+            }
+
+            $row = $r + 1;
+        }
+
+        ksort($recordsByPeriod);
+        $records = [];
+        foreach ($recordsByPeriod as $items) {
+            foreach ($items as $item) {
+                $records[] = $item;
+            }
+        }
+
+        return [
+            'periods' => array_keys($recordsByPeriod),
+            'records' => $records,
         ];
     }
 
@@ -4296,7 +4669,7 @@ class ExcelIngestionService
                 ['code' => $unitCode],
                 [
                     'name' => $meta['unit_name'],
-                    'description' => "Unit Bisnis {$meta['unit_name']}.",
+                    'description' => $meta['description'] ?? "Unit Bisnis {$meta['unit_name']}.",
                     'icon' => $meta['icon'],
                     'color' => $meta['color'],
                     'data_source' => 'excel',

@@ -643,4 +643,212 @@ class UnifiedExcelIngestionTest extends TestCase
             ]);
         }
     }
+
+    public function test_it_detects_previews_and_ingests_dkk_pnl_and_balance_sheet_via_controller(): void
+    {
+        $admin = User::factory()->create([
+            'email' => 'superadmin@mjg.com',
+            'name' => 'Super Admin',
+        ]);
+        GlobalBusinessUnit::firstOrCreate(['code' => 'dkk'], ['name' => 'Café DKK', 'data_source' => 'excel', 'is_active' => true]);
+
+        $syncResp = $this->actingAs($admin)->get(route('finance.sync'));
+        $syncResp->assertOk();
+        $syncResp->assertSee('Café DKK - PT Mekar Jetayu Auto Boga');
+
+        // 1. Buat workbook PNL Café DKK sintetis (2 sheet bulanan)
+        $pnlSpreadsheet = new Spreadsheet;
+        $shJan = $pnlSpreadsheet->getActiveSheet();
+        $shJan->setTitle('JANUARI26');
+        $shJan->setCellValue('A1', 'PNL');
+        $shJan->setCellValue('A2', 'CAFÉ DKK');
+        $shJan->setCellValue('A3', 46023); // 2026-01-01
+        $shJan->setCellValue('B5', 'KITCHEN');
+        $shJan->setCellValue('C5', 'BAR');
+        $shJan->setCellValue('D5', 'GELATO');
+        $shJan->setCellValue('E5', 'TOTAL');
+        $shJan->setCellValue('A6', 'Omset');
+        $shJan->setCellValue('B6', 1000000);
+        $shJan->setCellValue('C6', 500000);
+        $shJan->setCellValue('D6', 250000);
+        $shJan->setCellValue('E6', 1750000);
+        $shJan->setCellValue('A16', 'HPP');
+        $shJan->setCellValue('B16', 400000);
+        $shJan->setCellValue('C16', 150000);
+        $shJan->setCellValue('D16', 50000);
+        $shJan->setCellValue('E16', 600000);
+        $shJan->setCellValue('A21', 'BIAYA');
+        $shJan->setCellValue('A22', 'Biaya Gaji');
+        $shJan->setCellValue('E22', 300000);
+        $shJan->setCellValue('A32', 'Total Biaya');
+        $shJan->setCellValue('E32', 300000);
+        $shJan->setCellValue('A33', 'Biaya Packing dan Perlengkapan Resto');
+        $shJan->setCellValue('E33', -50000);
+        $shJan->setCellValue('A36', 'Pendapatan Lain-lain:');
+        $shJan->setCellValue('E36', 25000);
+        $shJan->setCellValue('A38', 'Sisa Anggaran Thr 2026');
+        $shJan->setCellValue('E38', 100000);
+        $shJan->setCellValue('A39', 'Laba Bersih');
+
+        $shInfo = $pnlSpreadsheet->createSheet();
+        $shInfo->setTitle('RINCIAN BIAYA');
+        $shInfo->setCellValue('A1', 'RINCIAN BIAYA JANUARI 26');
+
+        $tmpPnl = tempnam(sys_get_temp_dir(), 'dkk_pnl_').'.xlsx';
+        (new Xlsx($pnlSpreadsheet))->save($tmpPnl);
+
+        // File DKK harus ditolak di Ferdinand Satu Pintu, tapi cocok di kotak DKK
+        $mismatchPreview = $this->actingAs($admin)->postJson(route('finance.sync.preview'), [
+            'file' => new UploadedFile($tmpPnl, 'PNL_2026.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            'type' => 'ferdinand_satu_pintu',
+        ]);
+        $mismatchPreview->assertOk()->assertJson([
+            'is_type_match' => false,
+            'detected_type' => 'dkk_pnl',
+        ]);
+
+        $previewPnl = $this->actingAs($admin)->postJson(route('finance.sync.preview'), [
+            'file' => new UploadedFile($tmpPnl, 'PNL_2026.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            'type' => 'dkk',
+        ]);
+        $previewPnl->assertOk()->assertJson([
+            'is_type_match' => true,
+            'detected_type' => 'dkk_pnl',
+        ]);
+
+        $uploadPnl = $this->actingAs($admin)->post(route('finance.sync.excel'), [
+            'file' => new UploadedFile($tmpPnl, 'PNL_2026.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            'type' => 'dkk',
+        ]);
+        $uploadPnl->assertRedirect()->assertSessionHas('success');
+
+        $rev = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'revenue')->sum('amount');
+        $cogs = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'cogs')->sum('amount');
+        $opex = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'opex')->sum('amount');
+        $oi = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'other_income')->sum('amount');
+
+        $this->assertEquals(1750000.0, $rev);
+        $this->assertEquals(600000.0, $cogs);
+        $this->assertEquals(250000.0, $opex);
+        $this->assertEquals(125000.0, $oi);
+        $this->assertEquals(1025000.0, $rev - $cogs - $opex + $oi);
+
+        // 2. Buat workbook Neraca vertikal Café DKK sintetis
+        $bsSpreadsheet = new Spreadsheet;
+        $shLr = $bsSpreadsheet->getActiveSheet();
+        $shLr->setTitle('LR18');
+        $shLr->setCellValue('A1', 'Laporan Laba Rugi');
+        $shLr->setCellValue('A2', 'Café DKK');
+
+        $shNeraca = $bsSpreadsheet->createSheet();
+        $shNeraca->setTitle('Neraca');
+        // Blok 1: Per 30 SEPTEMBER2020 (tanpa spasi sebelum tahun)
+        $shNeraca->setCellValue('A1', 'NERACA');
+        $shNeraca->setCellValue('A2', 'Café DKK');
+        $shNeraca->setCellValue('A3', 'Per 30 SEPTEMBER2020');
+        $shNeraca->setCellValue('A5', 'AKTIVA');
+        $shNeraca->setCellValue('E5', 'PASIVA');
+        $shNeraca->setCellValue('A6', 'Kas Kasir');
+        $shNeraca->setCellValue('C6', 1500000);
+        $shNeraca->setCellValue('E6', 'Modal');
+        $shNeraca->setCellValue('G6', 1000000);
+        $shNeraca->setCellValue('E7', 'Hutang Gaji');
+        $shNeraca->setCellValue('G7', 500000);
+        $shNeraca->setCellValue('A9', 'Total Aktiva');
+        $shNeraca->setCellValue('C9', 1500000);
+        $shNeraca->setCellValue('E9', 'Total Pasiva');
+        $shNeraca->setCellValue('G9', 1500000);
+
+        // Blok 2: Per 31 OKTOBER 2026
+        $shNeraca->setCellValue('A12', 'NERACA');
+        $shNeraca->setCellValue('A13', 'Café DKK');
+        $shNeraca->setCellValue('A14', 'Per 31 OKTOBER 2026');
+        $shNeraca->setCellValue('A16', 'AKTIVA');
+        $shNeraca->setCellValue('E16', 'PASIVA');
+        $shNeraca->setCellValue('A17', 'Kas Besar');
+        $shNeraca->setCellValue('C17', 3000000);
+        $shNeraca->setCellValue('E17', 'Laba ditahan');
+        $shNeraca->setCellValue('G17', 2200000);
+        $shNeraca->setCellValue('E18', 'Hutang Belanja Gudang Besar');
+        $shNeraca->setCellValue('G18', 800000);
+        $shNeraca->setCellValue('A20', 'Total Aktiva');
+        $shNeraca->setCellValue('C20', 3000000);
+        $shNeraca->setCellValue('E20', 'Total Pasiva');
+        $shNeraca->setCellValue('G20', 3000000);
+
+        $tmpBs = tempnam(sys_get_temp_dir(), 'dkk_bs_').'.xlsx';
+        (new Xlsx($bsSpreadsheet))->save($tmpBs);
+
+        $uploadBs = $this->actingAs($admin)->post(route('finance.sync.excel'), [
+            'file' => new UploadedFile($tmpBs, 'neraca_dkk.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            'type' => 'dkk',
+        ]);
+        $uploadBs->assertRedirect()->assertSessionHas('success');
+
+        $this->assertEquals(1500000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2020-09-01')->where('report_type', 'balance_sheet')->where('category', 'asset')->sum('amount'));
+        $this->assertEquals(3000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('report_type', 'balance_sheet')->where('category', 'asset')->sum('amount'));
+        $this->assertEquals(2200000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('report_type', 'balance_sheet')->where('category', 'equity')->sum('amount'));
+        $this->assertEquals(800000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('report_type', 'balance_sheet')->where('category', 'liability')->sum('amount'));
+
+        // 3. Pastikan halaman laporan P&L dan Neraca DKK tampil normal
+        $this->actingAs($admin)->get(route('finance.pnl', ['business_unit' => 'dkk', 'period' => '2026-01-01']))->assertOk()->assertSee('Omset Kitchen');
+        $this->actingAs($admin)->get(route('finance.balance-sheet', ['business_unit' => 'dkk', 'period' => '2026-10-01']))->assertOk()->assertSee('Kas Besar');
+
+        @unlink($tmpPnl);
+        @unlink($tmpBs);
+    }
+
+    public function test_it_ingests_real_dkk_pnl_and_neraca_workbooks_with_zero_discrepancy(): void
+    {
+        $pnlPath = 'C:/Users/arisc/.gemini/antigravity/brain/15ebc671-41f6-4a53-8913-811d5d344d40/.user_uploaded/media_1796003034117_96ce322e.xlsx';
+        $bsPath = 'C:/Users/arisc/.gemini/antigravity/brain/15ebc671-41f6-4a53-8913-811d5d344d40/.user_uploaded/media_1796003034117_ba77dcd7.xlsx';
+
+        if (! file_exists($pnlPath) || ! file_exists($bsPath)) {
+            $this->markTestSkipped('Real Café DKK workbooks not found.');
+        }
+
+        $service = new ExcelIngestionService;
+
+        $this->assertEquals('dkk_pnl', $service->detectFileType($pnlPath)['type']);
+        $this->assertEquals('dkk_bs', $service->detectFileType($bsPath)['type']);
+
+        $resPnl = $service->ingestDkkPnlFile($pnlPath, 'PNL_2026.xlsx');
+        $this->assertCount(10, $resPnl['periods']);
+
+        // Verifikasi Januari 2026
+        $janRev = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'revenue')->sum('amount');
+        $janCogs = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'cogs')->sum('amount');
+        $janOpex = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'opex')->sum('amount');
+        $janOi = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-01-01')->where('category', 'other_income')->sum('amount');
+        $this->assertEqualsWithDelta(176311000.00, $janRev, 0.01);
+        $this->assertEqualsWithDelta(69563959.20, $janCogs, 0.01);
+        $this->assertEqualsWithDelta(-23604626.53, ($janRev - $janCogs - $janOpex + $janOi), 0.02);
+
+        // Verifikasi Maret 2026 (termasuk Sisa Anggaran Thr 2026)
+        $marRev = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-03-01')->where('category', 'revenue')->sum('amount');
+        $marCogs = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-03-01')->where('category', 'cogs')->sum('amount');
+        $marOpex = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-03-01')->where('category', 'opex')->sum('amount');
+        $marOi = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-03-01')->where('category', 'other_income')->sum('amount');
+        $this->assertEqualsWithDelta(106056200.27, ($marRev - $marCogs - $marOpex + $marOi), 0.02);
+
+        // Verifikasi Oktober 2026
+        $octRev = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('category', 'revenue')->sum('amount');
+        $octCogs = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('category', 'cogs')->sum('amount');
+        $octOpex = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('category', 'opex')->sum('amount');
+        $octOi = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('category', 'other_income')->sum('amount');
+        $this->assertEqualsWithDelta(211521200.00, $octRev, 0.01);
+        $this->assertEqualsWithDelta(83109022.67, $octCogs, 0.01);
+        $this->assertEqualsWithDelta(17847757.01, ($octRev - $octCogs - $octOpex + $octOi), 0.02);
+
+        // Verifikasi Neraca (81 periode: Feb 2019 - Okt 2026)
+        $resBs = $service->ingestDkkBalanceSheetFile($bsPath, 'neraca_dkk.xlsx');
+        $this->assertCount(81, $resBs['periods']);
+
+        $octAsset = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('report_type', 'balance_sheet')->where('category', 'asset')->sum('amount');
+        $octLiab = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('report_type', 'balance_sheet')->where('category', 'liability')->sum('amount');
+        $octEq = (float) GlobalFinancialRecord::where('business_unit_code', 'dkk')->where('period', '2026-10-01')->where('report_type', 'balance_sheet')->where('category', 'equity')->sum('amount');
+
+        $this->assertEqualsWithDelta(6612779221.93, $octAsset, 0.05);
+        $this->assertEqualsWithDelta(6612779222.27, ($octLiab + $octEq), 0.05);
+    }
 }

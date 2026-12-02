@@ -289,12 +289,13 @@ class GlobalFinanceController extends Controller
             try {
                 $iqos = new IqosSyncService;
                 $resIqos = $iqos->sync();
-                $results[] = 'Retail Store: '.($resIqos['count'] ?? 0).' periode disinkronkan.';
+                $sourceLabel = ($resIqos['source'] ?? 'database') === 'api' ? 'via API SIR-IQOS' : 'dari database SIR-IQOS';
+                $results[] = 'Retail Store: '.($resIqos['count'] ?? 0)." periode disinkronkan ({$sourceLabel}).";
 
                 GlobalIngestionLog::create([
                     'business_unit_code' => 'iqos',
                     'source_type' => 'database_sync',
-                    'filename' => 'sir_iqos.iqos_monthly_reports',
+                    'filename' => ($resIqos['source'] ?? 'database') === 'api' ? 'sir_iqos.api (/api/global-fa/reports)' : 'sir_iqos.iqos_monthly_reports',
                     'records_count' => $resIqos['count'] ?? 0,
                     'status' => 'success',
                     'details' => json_encode($resIqos),
@@ -629,6 +630,18 @@ class GlobalFinanceController extends Controller
                 } else {
                     $res = $service->ingestSangriaMohalaBalanceSheetFile($fullPath, $unitCode, $filename);
                     $msg = "{$unitLabel}: Berhasil mengimpor {$res['records_inserted']} baris data Neraca (Balance Sheet).";
+                }
+            } elseif (in_array($detectedType, ['dkk_pnl', 'dkk_bs'], true)) {
+                if (! ($request->user()?->canEditBusinessUnit('dkk') ?? true)) {
+                    throw new \InvalidArgumentException('Anda tidak memiliki izin edit untuk unit usaha Café DKK.');
+                }
+
+                if ($detectedType === 'dkk_pnl') {
+                    $res = $service->ingestDkkPnlFile($fullPath, $filename);
+                    $msg = "Café DKK: Berhasil mengimpor {$res['records_inserted']} baris data Laba Rugi (P&L) dari ".count($res['periods'] ?? []).' periode.';
+                } else {
+                    $res = $service->ingestDkkBalanceSheetFile($fullPath, $filename);
+                    $msg = "Café DKK: Berhasil mengimpor {$res['records_inserted']} baris data Neraca (Balance Sheet) dari ".count($res['periods'] ?? []).' periode.';
                 }
             } else {
                 $res = $service->ingestUniversalTemplate($fullPath, $type, $filename);

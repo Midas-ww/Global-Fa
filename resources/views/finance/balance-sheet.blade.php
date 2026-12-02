@@ -38,14 +38,21 @@
     <!-- FILTER TABS & STATUS BAR -->
     <div class="bg-white rounded-2xl p-4 sm:p-5 border border-[#e9e5d6] shadow-xs space-y-4">
         <!-- TOP: Quick Tabs for Business Unit -->
+        @php
+            $unitTabBase = 'px-3.5 py-1.5 rounded-tl-[1rem] rounded-br-[1rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1rem] hover:rounded-bl-[1rem] hover:rounded-tl-none hover:rounded-br-none text-xs font-bold transition-all duration-300 ease-in-out group cursor-pointer';
+            $unitTabActive = 'bg-[#ca8a04] text-white border border-[#ca8a04] shadow-xs';
+            $unitTabInactive = 'bg-white hover:bg-amber-50/80 text-slate-600 hover:text-[#ca8a04] border border-slate-200 hover:border-amber-200';
+            $entityTabActive = 'bg-[#ca8a04] text-white font-bold border border-[#ca8a04] shadow-xs';
+            $entityTabInactive = 'bg-slate-50 hover:bg-amber-50/80 text-slate-600 hover:text-[#ca8a04] border border-slate-200 hover:border-amber-200';
+        @endphp
         <div class="flex items-center justify-between flex-wrap gap-3">
             <div class="flex items-center gap-1.5 flex-wrap">
                 @if($isUnrestricted ?? true)
                 <!-- ALL / CONSOLIDATED TAB -->
                 <a href="{{ route('finance.balance-sheet', ['period' => $selectedPeriod]) }}"
-                   class="px-3.5 py-1.5 rounded-tl-[1rem] rounded-br-[1rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1rem] hover:rounded-bl-[1rem] hover:rounded-tl-none hover:rounded-br-none text-xs font-bold transition-all duration-300 cursor-pointer {{ empty($selectedBu) ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] shadow-2xs' : 'bg-white hover:bg-[#fef9c3] text-slate-700 hover:text-[#713f12] border border-slate-200' }}">
+                   class="{{ $unitTabBase }} {{ empty($selectedBu) ? $unitTabActive : $unitTabInactive }}">
                     <span class="flex items-center gap-1.5">
-                        <i data-lucide="layers" class="w-3.5 h-3.5 {{ empty($selectedBu) ? 'text-[#ca8a04]' : 'text-slate-400' }}"></i>
+                        <i data-lucide="layers" class="w-3.5 h-3.5 {{ empty($selectedBu) ? 'text-white' : 'text-slate-400 group-hover:text-[#ca8a04]' }}"></i>
                         <span>Semua (Konsolidasi Holding)</span>
                     </span>
                 </a>
@@ -59,9 +66,9 @@
                     }
                 @endphp
                 <a href="{{ route('finance.balance-sheet', $tabParams) }}"
-                   class="px-3.5 py-1.5 rounded-tl-[1rem] rounded-br-[1rem] rounded-tr-none rounded-bl-none hover:rounded-tr-[1rem] hover:rounded-bl-[1rem] hover:rounded-tl-none hover:rounded-br-none text-xs font-bold transition-all duration-300 cursor-pointer {{ $selectedBu === $bu['code'] ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] shadow-2xs' : 'bg-white hover:bg-[#fef9c3] text-slate-700 hover:text-[#713f12] border border-slate-200' }}">
+                   class="{{ $unitTabBase }} {{ $selectedBu === $bu['code'] ? $unitTabActive : $unitTabInactive }}">
                     <span class="flex items-center gap-1.5">
-                        <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {{ $bu['color'] }}"></span>
+                        <span class="w-2 h-2 rounded-full shrink-0 {{ $selectedBu === $bu['code'] ? 'ring-2 ring-white/80' : '' }}" style="background-color: {{ $bu['color'] }}"></span>
                         <span>{{ $bu['name'] }}</span>
                     </span>
                 </a>
@@ -173,12 +180,12 @@
                 </span>
                 <div class="flex items-center gap-1.5 flex-wrap">
                     <a href="{{ route('finance.balance-sheet', ['period' => $selectedPeriod, 'business_unit' => $selectedBu]) }}"
-                       class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all {{ empty($selectedEntity) ? 'bg-[#ca8a04]/10 text-[#713f12] border border-[#fde047] shadow-2xs' : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200' }}">
+                       class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all duration-200 {{ empty($selectedEntity) ? $entityTabActive : $entityTabInactive }}">
                         Semua Cabang
                     </a>
                     @foreach($entities as $e)
                     <a href="{{ route('finance.balance-sheet', ['period' => $selectedPeriod, 'business_unit' => $selectedBu, 'entity' => $e['code']]) }}"
-                       class="px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all {{ $selectedEntity === $e['code'] ? 'bg-[#ca8a04]/10 text-[#713f12] font-bold border border-[#fde047] shadow-2xs' : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200' }}">
+                       class="px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all duration-200 {{ $selectedEntity === $e['code'] ? $entityTabActive : $entityTabInactive }}">
                         {{ $e['name'] }}
                     </a>
                     @endforeach

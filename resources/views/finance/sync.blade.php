@@ -18,6 +18,7 @@
     $hasKandangAccess = $isUnres || ($user?->canAccessBusinessUnit('kandang') ?? false);
     $hasMohalaAccess = $isUnres || ($user?->canAccessBusinessUnit('mohala') ?? false);
     $hasSangriaAccess = $isUnres || ($user?->canAccessBusinessUnit('sangria') ?? false);
+    $hasDkkAccess = $isUnres || ($user?->canAccessBusinessUnit('dkk') ?? false);
 @endphp
 <div class="space-y-6 pb-12">
 
@@ -578,6 +579,47 @@
                         <button type="submit" class="px-4 py-2 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-xs font-bold transition flex items-center gap-1.5 shadow-xs cursor-pointer">
                             <i data-lucide="search-check" class="w-3.5 h-3.5 text-indigo-600"></i>
                             Cek & Import CCOD x ABC
+                        </button>
+                    </div>
+                </form>
+            </div>
+            @endif
+
+            @if($hasDkkAccess)
+            <!-- CAFÉ DKK (PT MEKAR JETAYU AUTO BOGA) UPLOAD BOX -->
+            <div class="p-4 rounded-xl border border-dashed border-pink-300 bg-[#fbfdfa] hover:bg-white transition">
+                <div class="flex items-center justify-between mb-2">
+                    <div class="flex items-center gap-2">
+                        <div class="w-8 h-8 rounded-lg bg-pink-50 text-pink-700 border border-pink-200 font-black text-xs flex items-center justify-center">
+                            DKK
+                        </div>
+                        <div>
+                            <h4 class="text-sm font-bold text-slate-900">Café DKK - PT Mekar Jetayu Auto Boga</h4>
+                            <p class="text-[11px] text-slate-400">Laporan Laba Rugi bulanan per-sheet (Kitchen, Bar & Gelato) & Neraca historis (Sheet Neraca)</p>
+                        </div>
+                    </div>
+                </div>
+
+                <form id="formDkkUpload" action="{{ route('finance.sync.excel') }}" method="POST" enctype="multipart/form-data" class="mt-3 space-y-3" onsubmit="return handleExcelImportSubmit(event, this)">
+                    @csrf
+                    <input type="hidden" name="type" value="dkk">
+                    <div class="relative flex items-center justify-center border-2 border-dashed border-slate-200 hover:border-pink-400 rounded-xl p-3 bg-white transition cursor-pointer group">
+                        <input type="file" name="file" accept=".xlsx,.xls" required class="absolute inset-0 opacity-0 cursor-pointer w-full h-full z-10" onchange="this.nextElementSibling.innerText = this.files[0]?.name || 'Pilih file Excel P&L atau Neraca Café DKK...'">
+                        <div class="text-center text-xs text-slate-500 flex items-center gap-2 pointer-events-none group-hover:text-pink-700">
+                            <i data-lucide="upload-cloud" class="w-4 h-4 text-pink-600"></i>
+                            <span class="font-medium text-slate-600">Pilih file Excel PNL / Neraca Café DKK (.xlsx / .xls)</span>
+                        </div>
+                    </div>
+                    <div class="flex items-center justify-between flex-wrap gap-2 pt-1">
+                        <div class="flex items-center gap-2">
+                            <input type="checkbox" name="overwrite" id="overwriteDkk" value="1" class="w-4 h-4 rounded border-slate-300 text-pink-600 focus:ring-pink-500 cursor-pointer">
+                            <label for="overwriteDkk" class="text-xs text-slate-600 font-medium cursor-pointer select-none">
+                                Timpa data jika file sudah ada (<span class="font-mono text-slate-400">Overwrite</span>)
+                            </label>
+                        </div>
+                        <button type="submit" class="px-4 py-2 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-xs font-bold transition flex items-center gap-1.5 shadow-xs cursor-pointer">
+                            <i data-lucide="search-check" class="w-3.5 h-3.5 text-pink-600"></i>
+                            Cek & Import Café DKK
                         </button>
                     </div>
                 </form>
