@@ -24,8 +24,8 @@ class User extends Authenticatable
         'tasya.laisafi1@mekar-jaya.com' => ['onbold'],
         'vionadelian@gmail.com' => ['sangria', 'mohala', 'iqos'],
         'fa.vionaa@gmail.com' => ['sangria', 'mohala', 'iqos'],
-        'fransiskalia21@gmail.com' => ['spbu', 'kandang'],
-        'paskaliaspbu89@gmail.com' => ['spbu', 'kandang'],
+        'fransiskalia21@gmail.com' => ['spbu', 'kandang', 'dkk'],
+        'paskaliaspbu89@gmail.com' => ['spbu', 'kandang', 'dkk'],
     ];
 
     protected $fillable = [

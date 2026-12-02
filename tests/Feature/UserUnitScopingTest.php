@@ -730,4 +730,34 @@ class UserUnitScopingTest extends TestCase
         $aquaBs->assertViewHas('availablePeriods', ['2026-10-01']);
         $aquaBs->assertViewHas('selectedPeriod', '2026-10-01');
     }
+
+    public function test_siska_accounts_can_access_and_edit_dkk_alongside_spbu_and_kandang(): void
+    {
+        GlobalBusinessUnit::firstOrCreate(
+            ['code' => 'kandang'],
+            [
+                'name' => 'Kandang',
+                'data_source' => 'excel',
+                'sort_order' => 6,
+                'is_active' => true,
+            ]
+        );
+
+        foreach (['fransiskalia21@gmail.com', 'paskaliaspbu89@gmail.com'] as $email) {
+            $siska = User::factory()->create([
+                'email' => $email,
+                'name' => 'Fransiska Lia',
+            ]);
+
+            $this->assertSame(['spbu', 'kandang', 'dkk'], $siska->accessibleBusinessUnitCodes());
+            $this->assertTrue($siska->canAccessBusinessUnit('dkk'));
+            $this->assertTrue($siska->canEditBusinessUnit('dkk'));
+            $this->assertTrue($siska->canEditBusinessUnit('kandang'));
+            $this->assertFalse($siska->canEditBusinessUnit('spbu'));
+            $this->assertFalse($siska->canAccessBusinessUnit('fmcg'));
+
+            $pnlResponse = $this->actingAs($siska)->get(route('finance.pnl', ['business_unit' => 'dkk']));
+            $pnlResponse->assertOk();
+        }
+    }
 }

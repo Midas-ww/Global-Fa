@@ -46,11 +46,11 @@ class UserUnitAssignmentSeeder extends Seeder
             ],
             'fransiskalia21@gmail.com' => [
                 'name' => 'Fransiska Lia',
-                'units' => ['spbu', 'kandang'],
+                'units' => ['spbu', 'kandang', 'dkk'],
             ],
             'paskaliaspbu89@gmail.com' => [
                 'name' => 'Fransiska Lia (Portal)',
-                'units' => ['spbu', 'kandang'],
+                'units' => ['spbu', 'kandang', 'dkk'],
             ],
         ];
 
