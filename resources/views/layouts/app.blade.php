@@ -292,6 +292,19 @@
                             </svg>
                             <span class="truncate flex-1 sidebar-label">Riwayat & Import Data</span>
                         </a>
+
+                        <!-- Menu Import Sementara (Data Mentahan / Running) -->
+                        <a href="{{ route('finance.temp-import') }}"
+                           title="Import Sementara"
+                           class="{{ $sidebarItemBase }} {{ request()->routeIs('finance.temp-import*') ? $sidebarActiveClass : $sidebarInactiveClass }}">
+                            <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                <polyline points="14 2 14 8 20 8" />
+                                <line x1="12" y1="18" x2="12" y2="12" />
+                                <line x1="9" y1="15" x2="15" y2="15" />
+                            </svg>
+                            <span class="truncate flex-1 sidebar-label">Import Sementara</span>
+                        </a>
                     </nav>
                 </div>
                 @endif
@@ -933,6 +946,85 @@
             const mainEl = document.getElementById('mainContentArea');
             if (mainEl) mainEl.addEventListener('scroll', updateHorizontalScrollbarMetrics);
         }
+
+        window.EXCEL_CHUNK_THRESHOLD_BYTES = 10 * 1024 * 1024;
+        window.EXCEL_CHUNK_SIZE_BYTES = 5 * 1024 * 1024;
+
+        window.generateUploadUuid = function () {
+            if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+                return window.crypto.randomUUID();
+            }
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+                const r = Math.random() * 16 | 0;
+                const v = c === 'x' ? r : (r & 0x3 | 0x8);
+                return v.toString(16);
+            });
+        };
+
+        window.uploadExcelInChunks = async function (file, { chunkUrl, csrfToken, onProgress }) {
+            const uploadId = window.generateUploadUuid();
+            const chunkSize = window.EXCEL_CHUNK_SIZE_BYTES;
+            const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+
+            for (let i = 0; i < totalChunks; i++) {
+                const start = i * chunkSize;
+                const end = Math.min(file.size, start + chunkSize);
+                const blob = file.slice(start, end);
+
+                let lastError = null;
+                let completedResult = null;
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                    try {
+                        const fd = new FormData();
+                        fd.append('upload_id', uploadId);
+                        fd.append('filename', file.name);
+                        fd.append('chunk_index', String(i));
+                        fd.append('total_chunks', String(totalChunks));
+                        fd.append('total_size', String(file.size));
+                        fd.append('chunk', blob, file.name + '.part');
+
+                        const res = await fetch(chunkUrl, {
+                            method: 'POST',
+                            headers: {
+                                'X-CSRF-TOKEN': csrfToken,
+                                'Accept': 'application/json',
+                                'X-Requested-With': 'XMLHttpRequest'
+                            },
+                            body: fd
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data.success) {
+                            throw new Error(data.message || `Gagal mengunggah potongan ${i + 1}/${totalChunks}.`);
+                        }
+                        completedResult = data;
+                        lastError = null;
+                        break;
+                    } catch (err) {
+                        lastError = err;
+                        if (attempt < 3) {
+                            await new Promise(r => setTimeout(r, 600 * attempt));
+                        }
+                    }
+                }
+
+                if (lastError) {
+                    throw lastError;
+                }
+
+                if (typeof onProgress === 'function') {
+                    const pct = Math.round(((i + 1) / totalChunks) * 100);
+                    onProgress({
+                        percent: pct,
+                        chunkIndex: i + 1,
+                        totalChunks: totalChunks,
+                        fileName: file.name,
+                        completed: Boolean(completedResult && completedResult.completed)
+                    });
+                }
+            }
+
+            return uploadId;
+        };
     </script>
     @yield('scripts')
 </body>

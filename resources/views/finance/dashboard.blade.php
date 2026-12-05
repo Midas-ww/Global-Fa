@@ -229,7 +229,7 @@
                 </div>
 
                 <!-- Micro Stats Strip -->
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 py-2.5 px-3 bg-[#faf8f0] rounded-xl border border-[#e9e5d6] my-3.5 text-xs">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 py-2 px-3 bg-[#faf8f0] rounded-xl border border-[#e9e5d6] my-2.5 text-xs">
                     <div>
                         <span class="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">Total Omzet Periode</span>
                         <span class="font-bold text-slate-900 font-mono text-xs sm:text-sm">Rp {{ number_format($summary['kpis']['revenue'] ?? 0, 0, ',', '.') }}</span>
@@ -249,8 +249,8 @@
                     </div>
                 </div>
 
-                <!-- Canvas Container (h-72 sm:h-80) -->
-                <div class="relative w-full h-72 sm:h-80">
+                <!-- Canvas Container -->
+                <div class="relative w-full h-64 sm:h-[275px]">
                     <canvas id="financialTrendChart"></canvas>
                 </div>
             </div>
@@ -278,7 +278,7 @@
                 <!-- Doughnut + Breakdown Grid -->
                 <div class="grid grid-cols-1 sm:grid-cols-12 gap-5 items-center mt-3">
                     <!-- Doughnut Chart Container with Center Summary -->
-                    <div class="sm:col-span-5 relative h-72 sm:h-80 flex items-center justify-center">
+                    <div class="sm:col-span-5 relative h-64 sm:h-[290px] flex items-center justify-center">
                         <canvas id="buDoughnutChart"></canvas>
                         <!-- Center Summary Inside Doughnut Hole -->
                         <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center px-4">
@@ -294,8 +294,8 @@
                         </div>
                     </div>
 
-                    <!-- Breakdown List Per Unit Bisnis (Panjang & Mengisi Ruang Vertikal) -->
-                    <div class="sm:col-span-7 space-y-2.5 max-h-[440px] overflow-y-auto pr-1 custom-scrollbar">
+                    <!-- Breakdown List Per Unit Bisnis (Tinggi sejajar grafik kiri) -->
+                    <div class="sm:col-span-7 space-y-2 max-h-[345px] overflow-y-auto pr-1 custom-scrollbar">
                         @php
                             $cornPalette = [
                                 '#ca8a04', // Golden Corn (Kuning Jagung Matang)
@@ -336,7 +336,7 @@
                 </div>
             </div>
 
-            <div class="pt-3 border-t border-[#e9e5d6] flex items-center justify-between text-xs text-slate-500 mt-4">
+            <div class="pt-3 border-t border-[#e9e5d6] flex items-center justify-between text-xs text-slate-500 mt-2">
                 <span>Total Omzet: <strong class="text-slate-800 font-mono">Rp {{ number_format($summary['kpis']['revenue'] ?? 0, 0, ',', '.') }}</strong></span>
                 <span class="text-[11px] text-[#ca8a04] font-bold">100% Terkonsolidasi</span>
             </div>
@@ -378,8 +378,13 @@
                     $toneColor = $cornPalette[$idx % count($cornPalette)];
                 @endphp
                 <div class="bg-white p-3.5 rounded-xl border border-[#e9e5d6]">
-                    <div class="flex items-center justify-between text-xs mb-2">
-                        <span class="font-bold text-slate-800 truncate">{{ $bu['name'] }}</span>
+                    <div class="flex items-center justify-between text-xs mb-2 gap-1.5">
+                        <span class="font-bold text-slate-800 truncate flex items-center gap-1.5">
+                            <span class="truncate">{{ $bu['name'] }}</span>
+                            @if($bu['is_running'] ?? false)
+                            <span class="px-1.5 py-0.2 rounded text-[9px] font-black uppercase bg-[#fef9c3] text-[#713f12] border border-[#fde047] shrink-0">Sementara</span>
+                            @endif
+                        </span>
                         <span class="font-mono font-bold text-slate-900">{{ $pct }}%</span>
                     </div>
                     <div class="w-full bg-[#ede8df] rounded-full h-2 overflow-hidden">
@@ -414,6 +419,9 @@
                         <td class="p-4 pl-6 font-bold text-slate-900 flex items-center gap-2.5">
                             <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: {{ $tableTone }}"></span>
                             <span>{{ $bu['name'] }}</span>
+                            @if($bu['is_running'] ?? false)
+                            <span class="px-1.5 py-0.2 rounded text-[9px] font-black uppercase bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                            @endif
                         </td>
                         <td class="p-4 text-right font-bold text-slate-900 font-mono">Rp {{ number_format($bu['revenue'], 0, ',', '.') }}</td>
                         <td class="p-4 text-right text-slate-600 font-mono">Rp {{ number_format($bu['cogs'], 0, ',', '.') }}</td>

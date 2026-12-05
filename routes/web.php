@@ -24,6 +24,12 @@ Route::middleware(['auth'])->group(function () {
     Route::post('/sync/preview-excel', [GlobalFinanceController::class, 'previewExcel'])->name('finance.sync.preview');
     Route::delete('/sync/logs/bulk-delete', [GlobalFinanceController::class, 'bulkDeleteIngestionLogs'])->name('finance.sync.bulk-delete');
     Route::delete('/sync/log/{id}', [GlobalFinanceController::class, 'deleteIngestionLog'])->name('finance.sync.delete-log');
+    Route::post('/uploads/chunk', [GlobalFinanceController::class, 'uploadChunk'])->name('finance.uploads.chunk');
+
+    // Import Sementara (Data Mentahan / Running Sebelum Closing)
+    Route::get('/import-sementara', [GlobalFinanceController::class, 'tempImportView'])->name('finance.temp-import');
+    Route::post('/import-sementara/preview', [GlobalFinanceController::class, 'previewTempImport'])->name('finance.temp-import.preview');
+    Route::post('/import-sementara/commit', [GlobalFinanceController::class, 'commitTempImport'])->name('finance.temp-import.commit');
 
     // Input & Edit Manual Transaksi Finansial (Hanya Unit Excel yang Diizinkan)
     Route::post('/records/save', [GlobalFinanceController::class, 'saveFinancialRecord'])->name('finance.records.save');

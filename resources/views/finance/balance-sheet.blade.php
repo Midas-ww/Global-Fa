@@ -137,6 +137,11 @@
                     <i data-lucide="lock" class="w-3.5 h-3.5 text-emerald-600"></i>
                     <span>Data Resmi Terkunci</span>
                 </div>
+                @elseif($bs['has_temp_data'] ?? false)
+                <div class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#fef9c3] text-[#713f12] border border-[#fde047] text-xs font-bold shadow-2xs" title="Data sementara (running) hasil Import Sementara sebelum closing resmi.">
+                    <i data-lucide="clock" class="w-3.5 h-3.5 text-[#ca8a04]"></i>
+                    <span>Data Sementara (Belum Closing)</span>
+                </div>
                 @elseif($selectedBu)
                 <div class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#fef9c3] text-[#713f12] border border-[#fde047] text-xs font-bold shadow-2xs" title="Neraca dalam mode draft / pengisian akun manual sementara.">
                     <i data-lucide="edit-3" class="w-3.5 h-3.5 text-[#ca8a04]"></i>
@@ -245,6 +250,8 @@
                                             <span>{{ $item->account_name }}</span>
                                             @if($isSkeleton)
                                             <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">Template</span>
+                                            @elseif(($item->source_type ?? '') === 'excel_temp' || ($item->status ?? '') === 'running')
+                                            <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
                                             @elseif(($item->source_type ?? '') === 'manual')
                                             <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Manual</span>
                                             @endif
@@ -327,7 +334,9 @@
                                                 <span>{{ $item->account_name }}</span>
                                                 @if($isSkeleton)
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">Template</span>
-                                                @elseif(($item->source_type ?? '') === 'manual')
+                                                @elseif(($item->source_type ?? '') === 'excel_temp' || ($item->status ?? '') === 'running')
+                                            <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                                            @elseif(($item->source_type ?? '') === 'manual')
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Manual</span>
                                                 @endif
                                             </div>
@@ -388,7 +397,9 @@
                                                 <span>{{ $item->account_name }}</span>
                                                 @if($isSkeleton)
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">Template</span>
-                                                @elseif(($item->source_type ?? '') === 'manual')
+                                                @elseif(($item->source_type ?? '') === 'excel_temp' || ($item->status ?? '') === 'running')
+                                            <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                                            @elseif(($item->source_type ?? '') === 'manual')
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Manual</span>
                                                 @endif
                                             </div>

@@ -2387,7 +2387,8 @@ class ExcelIngestionService
         }
 
         $startRow = ($headerRowIndex ?? 4) + 1;
-        $batch = [];
+        $recordsToInsert = [];
+        $scopes = [];
         $totalRecords = 0;
         $insertedEntities = [];
         $insertedPeriods = [];
@@ -2452,7 +2453,7 @@ class ExcelIngestionService
 
             $amount = (float) str_replace([',', ' '], '', $rawAmount);
 
-            $batch[] = [
+            $recordsToInsert[] = [
                 'business_unit_code' => $businessUnitCode,
                 'entity_code' => $entityCode,
                 'period' => $period,
@@ -2469,20 +2470,34 @@ class ExcelIngestionService
                 'updated_at' => now(),
             ];
 
+            $scopes["{$entityCode}|{$period}|{$reportType}"] = [
+                'entity_code' => $entityCode,
+                'period' => $period,
+                'report_type' => $reportType,
+            ];
             $insertedEntities[$entityCode] = true;
             $insertedPeriods[$period] = true;
+        }
 
-            if (count($batch) >= 500) {
-                GlobalFinancialRecord::insert($batch);
-                $totalRecords += count($batch);
-                $batch = [];
+        DB::transaction(function () use ($businessUnitCode, $scopes, $recordsToInsert, &$totalRecords): void {
+            foreach ($scopes as $scope) {
+                GlobalFinancialRecord::query()
+                    ->where('business_unit_code', $businessUnitCode)
+                    ->where('entity_code', $scope['entity_code'])
+                    ->where('period', $scope['period'])
+                    ->where('report_type', $scope['report_type'])
+                    ->where(function ($q): void {
+                        $q->whereIn('source_type', ['excel_upload', 'excel_temp'])
+                            ->orWhere('status', 'running');
+                    })
+                    ->delete();
             }
-        }
 
-        if (! empty($batch)) {
-            GlobalFinancialRecord::insert($batch);
-            $totalRecords += count($batch);
-        }
+            foreach (array_chunk($recordsToInsert, 500) as $chunk) {
+                GlobalFinancialRecord::insert($chunk);
+                $totalRecords += count($chunk);
+            }
+        });
 
         return [
             'success' => true,

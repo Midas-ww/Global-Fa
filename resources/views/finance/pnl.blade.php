@@ -230,7 +230,12 @@
                             <i data-lucide="{{ $buItem['icon'] ?: 'building-2' }}" class="w-4 h-4"></i>
                         </div>
                         <div>
-                            <h4 class="text-xs font-bold text-slate-900">{{ $buItem['name'] }}</h4>
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                                <h4 class="text-xs font-bold text-slate-900">{{ $buItem['name'] }}</h4>
+                                @if($buItem['is_running'] ?? false)
+                                <span class="px-1.5 py-0.2 rounded text-[9px] font-black uppercase bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                                @endif
+                            </div>
                             <span class="text-[10px] font-mono font-bold text-slate-400 uppercase">{{ $buItem['code'] }}</span>
                         </div>
                     </div>
@@ -378,18 +383,27 @@
     <div class="bg-white rounded-2xl border border-[#e9e5d6] shadow-xs overflow-hidden">
         <div class="p-5 border-b border-[#e9e5d6] flex items-center justify-between bg-white flex-wrap gap-3">
             <div>
-                <h3 class="text-base font-extrabold text-slate-900 tracking-tight">
-                    @if(empty($selectedBu))
-                        LAPORAN LABA RUGI KONSOLIDASI GLOBAL (ALL HOLDING)
-                    @else
-                        @php $currentBuObj = collect($businessUnits)->firstWhere('code', $selectedBu); @endphp
-                        LAPORAN LABA RUGI &mdash; {{ strtoupper($currentBuObj['name'] ?? $selectedBu) }}
-                        @if($selectedEntity)
-                            @php $curEntObj = collect($currentBuObj['entities'] ?? [])->firstWhere('code', $selectedEntity); @endphp
-                            ({{ $curEntObj['name'] ?? $selectedEntity }})
+                <div class="flex items-center gap-2 flex-wrap">
+                    <h3 class="text-base font-extrabold text-slate-900 tracking-tight">
+                        @if(empty($selectedBu))
+                            LAPORAN LABA RUGI KONSOLIDASI GLOBAL (ALL HOLDING)
+                        @else
+                            @php $currentBuObj = collect($businessUnits)->firstWhere('code', $selectedBu); @endphp
+                            LAPORAN LABA RUGI &mdash; {{ strtoupper($currentBuObj['name'] ?? $selectedBu) }}
+                            @if($selectedEntity)
+                                @php $curEntObj = collect($currentBuObj['entities'] ?? [])->firstWhere('code', $selectedEntity); @endphp
+                                ({{ $curEntObj['name'] ?? $selectedEntity }})
+                            @endif
                         @endif
+                    </h3>
+                    @if($pnl['has_running_data'] ?? false)
+                    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#fef9c3] text-[#713f12] border border-[#fde047] text-[10px] font-black uppercase tracking-wider"
+                          title="{{ !empty($pnl['running_units']) ? 'Unit sementara: '.implode(', ', $pnl['running_units']) : 'Data sementara (running) belum closing' }}">
+                        <i data-lucide="clock" class="w-3 h-3 text-[#ca8a04]"></i>
+                        <span>Data Sementara (Belum Closing)</span>
+                    </span>
                     @endif
-                </h3>
+                </div>
                 <p class="text-xs text-slate-400">Periode berakhir per {{ $pnl['period_label'] }} (Mata Uang: IDR Rupiah)</p>
             </div>
 
@@ -437,6 +451,9 @@
                             <td class="p-2.5 text-slate-800">
                                 <div class="flex items-center gap-2">
                                     <span>{{ $item['account_name'] }}</span>
+                                    @if($item['is_running'] ?? false)
+                                    <span class="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                                    @endif
                                     @if(empty($selectedBu) && !empty($item['business_unit_code']))
                                     <span class="px-1.5 py-0.2 rounded text-[10px] font-bold uppercase tracking-wider
                                         @if(str_contains(strtolower($item['business_unit_code']), 'spbu')) bg-rose-50 text-rose-700 border border-rose-200

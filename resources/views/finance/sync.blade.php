@@ -852,8 +852,8 @@
             <div id="previewLoadingState" class="py-12 flex flex-col items-center justify-center space-y-3 text-center">
                 <div class="w-10 h-10 border-3 border-[#edd7ce] border-t-[#ca8a04] rounded-full animate-spin"></div>
                 <div>
-                    <h4 class="font-bold text-slate-800 text-sm">Menganalisis Berkas Excel...</h4>
-                    <p class="text-xs text-slate-400 mt-1 max-w-md">Membaca struktur sheet, mendeteksi tipe format, memeriksa histori duplikasi, dan mengekstrak ringkasan akun finansial.</p>
+                    <h4 class="font-bold text-slate-800 text-sm" id="previewLoadingTitle">Menganalisis Berkas Excel...</h4>
+                    <p class="text-xs text-slate-400 mt-1 max-w-md" id="previewLoadingProgressText">Membaca struktur sheet, mendeteksi tipe format, memeriksa histori duplikasi, dan mengekstrak ringkasan akun finansial.</p>
                 </div>
             </div>
 
@@ -1007,7 +1007,7 @@
 <script>
     let currentActiveForm = null;
 
-    function handleExcelImportSubmit(event, form) {
+    async function handleExcelImportSubmit(event, form) {
         if (form.dataset.confirmed === "true") {
             return true;
         }
@@ -1023,27 +1023,66 @@
         currentActiveForm = form;
         openPreviewModal();
 
-        const formData = new FormData(form);
+        let hiddenChunkInput = form.querySelector('input[name="chunked_upload_id"]');
+        if (hiddenChunkInput) {
+            hiddenChunkInput.remove();
+        }
+        fileInput.disabled = false;
 
-        fetch('{{ route("finance.sync.preview") }}', {
-            method: 'POST',
-            headers: {
-                'X-Requested-With': 'XMLHttpRequest',
-                'X-CSRF-TOKEN': '{{ csrf_token() }}'
-            },
-            body: formData
-        })
-        .then(async response => {
+        const file = fileInput.files[0];
+        const titleEl = document.getElementById('previewLoadingTitle');
+        const subEl = document.getElementById('previewLoadingProgressText');
+        const formData = new FormData();
+        const typeInput = form.querySelector('input[name="type"], select[name="type"]');
+        if (typeInput) {
+            formData.append('type', typeInput.value);
+        }
+
+        try {
+            if (file.size >= (window.EXCEL_CHUNK_THRESHOLD_BYTES || (10 * 1024 * 1024))) {
+                titleEl.innerText = 'Mengunggah Berkas Besar Secara Bertahap...';
+                subEl.innerText = `Memulai upload ${file.name}...`;
+
+                const uploadId = await window.uploadExcelInChunks(file, {
+                    chunkUrl: '{{ route("finance.uploads.chunk") }}',
+                    csrfToken: '{{ csrf_token() }}',
+                    onProgress: ({ percent, chunkIndex, totalChunks, fileName }) => {
+                        subEl.innerText = `Mengunggah ${fileName}: potongan ${chunkIndex}/${totalChunks} (${percent}%)`;
+                    }
+                });
+
+                hiddenChunkInput = document.createElement('input');
+                hiddenChunkInput.type = 'hidden';
+                hiddenChunkInput.name = 'chunked_upload_id';
+                hiddenChunkInput.value = uploadId;
+                form.appendChild(hiddenChunkInput);
+
+                formData.append('chunked_upload_id', uploadId);
+                titleEl.innerText = 'Menganalisis Berkas Excel...';
+                subEl.innerText = 'File utuh terverifikasi. Membaca struktur sheet & ringkasan akun...';
+            } else {
+                titleEl.innerText = 'Menganalisis Berkas Excel...';
+                subEl.innerText = 'Membaca struktur sheet, mendeteksi tipe format, memeriksa histori duplikasi, dan mengekstrak ringkasan akun finansial.';
+                formData.append('file', file, file.name);
+            }
+
+            const response = await fetch('{{ route("finance.sync.preview") }}', {
+                method: 'POST',
+                headers: {
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-CSRF-TOKEN': '{{ csrf_token() }}'
+                },
+                body: formData
+            });
             const data = await response.json();
             if (!response.ok || !data.success) {
                 showPreviewError(data.message || data.match_error || 'Gagal memverifikasi berkas Excel.');
-                return;
+                return false;
             }
             renderPreviewData(data);
-        })
-        .catch(err => {
-            showPreviewError('Terjadi kesalahan jaringan atau berkas terlalu besar: ' + err.message);
-        });
+        } catch (err) {
+            showPreviewError('Terjadi kesalahan jaringan atau berkas gagal diproses: ' + err.message);
+        }
 
         return false;
     }
@@ -1065,6 +1104,10 @@
         modal.classList.add('hidden');
         if (currentActiveForm) {
             currentActiveForm.dataset.confirmed = "";
+            const rawInput = currentActiveForm.querySelector('input[type="file"]');
+            if (rawInput) {
+                rawInput.disabled = false;
+            }
         }
     }
 
@@ -1190,6 +1233,13 @@
         const btnConfirm = document.getElementById('btnConfirmImport');
         btnConfirm.disabled = true;
         document.getElementById('btnConfirmText').innerText = 'Menyimpan ke Database...';
+
+        // Jika sudah diupload bertahap ke server, nonaktifkan raw file input agar tidak mengunggah ulang 2x
+        const chunkHidden = currentActiveForm.querySelector('input[name="chunked_upload_id"]');
+        const rawFileInput = currentActiveForm.querySelector('input[type="file"]');
+        if (chunkHidden && chunkHidden.value && rawFileInput) {
+            rawFileInput.disabled = true;
+        }
 
         currentActiveForm.dataset.confirmed = "true";
         currentActiveForm.submit();

@@ -7,6 +7,7 @@ use App\Models\GlobalEntity;
 use App\Models\GlobalFinancialRecord;
 use App\Models\GlobalPeriodNote;
 use Carbon\Carbon;
+use Illuminate\Support\Collection;
 
 class ConsolidationReportService
 {
@@ -163,12 +164,32 @@ class ConsolidationReportService
         $populatedLookup = array_flip($populatedPeriods);
         $notedLookup = array_flip($notedPeriods);
 
-        $options = array_map(function (string $period) use ($populatedLookup, $notedLookup): array {
+        $finalPeriods = [];
+        if (! empty($populatedPeriods)) {
+            $finalPeriods = GlobalFinancialRecord::query()
+                ->when($businessUnitCode !== null, fn ($q) => $q->where('business_unit_code', $businessUnitCode))
+                ->when($businessUnitCode === null && $allowedBuCodes !== null, fn ($q) => $q->whereIn('business_unit_code', $allowedBuCodes))
+                ->where('report_type', $reportType)
+                ->whereIn('period', $populatedPeriods)
+                ->where('status', '!=', 'running')
+                ->where('source_type', '!=', 'excel_temp')
+                ->select('period')
+                ->distinct()
+                ->pluck('period')
+                ->map(fn ($d) => Carbon::parse($d)->format('Y-m-d'))
+                ->all();
+        }
+        $finalLookup = array_flip($finalPeriods);
+
+        $options = array_map(function (string $period) use ($populatedLookup, $notedLookup, $finalLookup): array {
             $hasData = isset($populatedLookup[$period]);
             $hasNote = isset($notedLookup[$period]);
+            $isRunningOnly = $hasData && ! isset($finalLookup[$period]);
             $baseLabel = Carbon::parse($period)->translatedFormat('F Y');
 
-            if ($hasData) {
+            if ($isRunningOnly) {
+                $label = $baseLabel.' (Sementara)';
+            } elseif ($hasData) {
                 $label = $baseLabel;
             } elseif ($hasNote) {
                 $label = $baseLabel.' (Ada Catatan)';
@@ -181,6 +202,7 @@ class ConsolidationReportService
                 'label' => $label,
                 'has_data' => $hasData,
                 'has_note' => $hasNote,
+                'is_running' => $isRunningOnly,
             ];
         }, $allPeriods);
 
@@ -295,6 +317,7 @@ class ConsolidationReportService
                 'opex' => $bOpex,
                 'net_profit' => $bNet,
                 'net_margin' => $bRev > 0 ? round(($bNet / $bRev) * 100, 2) : 0,
+                'is_running' => $this->hasRunningTempRecords($buRecs),
             ];
         }
 
@@ -459,6 +482,8 @@ class ConsolidationReportService
                     'business_unit_code' => $buCodeOfItem,
                     'entity_code' => $firstRec?->entity_code,
                     'source_type' => $matchedCur->first()?->source_type,
+                    'status' => $matchedCur->first()?->status,
+                    'is_running' => $this->hasRunningTempRecords($matchedCur),
                     'current_amount' => $curAmount,
                     'previous_amount' => $prevAmount,
                     'variance' => $variance,
@@ -570,6 +595,7 @@ class ConsolidationReportService
                 'opex' => $bOpex,
                 'net_profit' => $bNet,
                 'net_margin' => $bRev > 0 ? round(($bNet / $bRev) * 100, 2) : 0,
+                'is_running' => $this->hasRunningTempRecords($buRecs),
             ];
         }
 
@@ -615,10 +641,19 @@ class ConsolidationReportService
             }
         }
 
+        $runningUnits = collect($byBusinessUnit)
+            ->filter(fn (array $b): bool => $b['is_running'])
+            ->pluck('name')
+            ->values()
+            ->all();
+        $hasRunningData = $this->hasRunningTempRecords($curRecs);
+
         return [
             'period' => $period,
             'period_label' => Carbon::parse($period)->translatedFormat('F Y'),
             'previous_period_label' => Carbon::parse($prevPeriod)->translatedFormat('F Y'),
+            'has_running_data' => $hasRunningData,
+            'running_units' => $runningUnits,
             'filters' => [
                 'business_unit_code' => $buCode,
                 'entity_code' => $entityCode,
@@ -672,7 +707,8 @@ class ConsolidationReportService
 
         $records = $query->get();
 
-        $hasOfficialData = $records->contains(fn ($r) => in_array($r->source_type, ['excel_upload', 'database_sync']));
+        $hasOfficialData = $records->contains(fn ($r) => in_array($r->source_type, ['excel_upload', 'database_sync', 'api']) && ($r->status ?? 'final') !== 'running');
+        $hasTempData = $this->hasRunningTempRecords($records);
         $hasManualData = $records->contains(fn ($r) => $r->source_type === 'manual');
         $isSkeleton = false;
 
@@ -776,6 +812,7 @@ class ConsolidationReportService
             'period' => $period,
             'period_label' => Carbon::parse($period)->translatedFormat('F Y'),
             'has_official_data' => $hasOfficialData,
+            'has_temp_data' => $hasTempData,
             'has_manual_data' => $hasManualData,
             'is_skeleton' => $isSkeleton,
             'account_suggestions' => $accountSuggestions,
@@ -799,5 +836,15 @@ class ConsolidationReportService
             'total_liabilities_and_equity' => $totalLiab + $totalEquity,
             'is_balanced' => abs($totalAssets - ($totalLiab + $totalEquity)) < 10.0,
         ];
+    }
+
+    /**
+     * Cek apakah koleksi baris berisi data sementara (running / excel_temp).
+     *
+     * @param  Collection<int, mixed>  $records
+     */
+    protected function hasRunningTempRecords(Collection $records): bool
+    {
+        return $records->contains(fn ($r): bool => ($r->status ?? 'final') === 'running' || ($r->source_type ?? '') === 'excel_temp');
     }
 }

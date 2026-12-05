@@ -7,12 +7,14 @@ use App\Models\GlobalEntity;
 use App\Models\GlobalFinancialRecord;
 use App\Models\GlobalIngestionLog;
 use App\Models\GlobalPeriodNote;
+use App\Services\GlobalFinance\ChunkedUploadService;
 use App\Services\GlobalFinance\ConsolidationReportService;
 use App\Services\GlobalFinance\ExcelIngestionService;
 use App\Services\GlobalFinance\IntercompanyEliminationService;
 use App\Services\GlobalFinance\IqosSyncService;
 use App\Services\GlobalFinance\OnBoldSyncService;
 use App\Services\GlobalFinance\SpbuSyncService;
+use App\Services\GlobalFinance\TempImportService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -25,7 +27,9 @@ class GlobalFinanceController extends Controller
 {
     public function __construct(
         protected ConsolidationReportService $reportService,
-        protected IntercompanyEliminationService $eliminationService
+        protected IntercompanyEliminationService $eliminationService,
+        protected TempImportService $tempImportService,
+        protected ChunkedUploadService $chunkedUploadService
     ) {}
 
     /**
@@ -413,11 +417,15 @@ class GlobalFinanceController extends Controller
         }
 
         $request->validate([
-            'file' => 'required|file|mimes:xlsx,xls,csv|max:51200',
+            'file' => 'required_without:chunked_upload_id|file|mimes:xlsx,xls,csv|max:51200',
+            'chunked_upload_id' => 'required_without:file|uuid',
             'type' => 'required|string',
         ]);
 
-        $file = $request->file('file');
+        @ini_set('memory_limit', '512M');
+        @set_time_limit(180);
+
+        $source = $this->resolveSyncExcelSource($request);
         $type = $request->input('type');
 
         if ($type === 'auto') {
@@ -464,7 +472,7 @@ class GlobalFinanceController extends Controller
 
         try {
             $service = new ExcelIngestionService;
-            $preview = $service->previewFile($file->getRealPath(), $type, $file->getClientOriginalName());
+            $preview = $service->previewFile($source['full_path'], $type, $source['filename']);
 
             return response()->json($preview);
         } catch (\Throwable $e) {
@@ -485,12 +493,15 @@ class GlobalFinanceController extends Controller
         }
 
         $request->validate([
-            'file' => 'required|file|mimes:xlsx,xls,csv|max:51200', // max 50MB
+            'file' => 'required_without:chunked_upload_id|file|mimes:xlsx,xls,csv|max:51200', // max 50MB
+            'chunked_upload_id' => 'required_without:file|uuid',
             'type' => 'required|string',
             'overwrite' => 'nullable|boolean',
         ]);
 
-        $file = $request->file('file');
+        @ini_set('memory_limit', '512M');
+        @set_time_limit(180);
+
         $type = $request->input('type');
 
         if ($type === 'auto') {
@@ -520,9 +531,10 @@ class GlobalFinanceController extends Controller
             return back()->with('error', 'Akses ditolak: Unit usaha ini bersumber dari database otomatis atau Anda tidak memiliki izin edit.');
         }
 
-        $filename = $file->getClientOriginalName();
+        $source = $this->resolveSyncExcelSource($request);
+        $filename = $source['filename'];
         $overwrite = $request->boolean('overwrite');
-        $fileHash = hash_file('sha256', $file->getRealPath());
+        $fileHash = hash_file('sha256', $source['full_path']);
 
         // 1. Deteksi apakah file Excel ini sudah pernah diimpor sebelumnya
         if (! $overwrite) {
@@ -549,7 +561,17 @@ class GlobalFinanceController extends Controller
             }
         }
 
-        $path = $file->storeAs('imports', time().'_'.$filename);
+        $path = 'imports/'.time().'_'.$filename;
+        if ($source['is_chunked']) {
+            $stream = fopen($source['full_path'], 'rb');
+            if ($stream !== false) {
+                Storage::writeStream($path, $stream);
+                fclose($stream);
+            }
+            $this->chunkedUploadService->cleanupUpload((int) ($request->user()?->id ?? 0), (string) $source['chunk_id']);
+        } else {
+            $path = $request->file('file')->storeAs('imports', time().'_'.$filename);
+        }
         $fullPath = Storage::path($path);
 
         $service = new ExcelIngestionService;
@@ -745,28 +767,7 @@ class GlobalFinanceController extends Controller
                     ->where('status', 'success')
                     ->exists();
 
-                if (! $hasOtherActiveLog && $log->source_type === 'excel_upload') {
-                    $query = GlobalFinancialRecord::query()
-                        ->where('source_type', 'excel_upload');
-
-                    if ($log->business_unit_code === 'abc') {
-                        $query->whereIn('business_unit_code', ['abc', 'ccod'])
-                            ->where(function ($q) use ($log) {
-                                $q->where('notes', $log->filename)
-                                    ->orWhere('notes', 'like', '%PL Depo ABC%')
-                                    ->orWhere('notes', 'like', '%PL Depo CCOD%')
-                                    ->orWhere('notes', 'like', '%Neraca Gabungan PT MJSM%');
-                            });
-                    } else {
-                        $query->where('business_unit_code', $log->business_unit_code)
-                            ->where(function ($q) use ($log) {
-                                $q->where('notes', $log->filename)
-                                    ->orWhereNull('notes');
-                            });
-                    }
-
-                    $totalDeletedRecords += $query->delete();
-                }
+                $totalDeletedRecords += $this->cleanupIngestionLogRecords($log, $hasOtherActiveLog);
                 $log->delete();
             }
         });
@@ -800,37 +801,67 @@ class GlobalFinanceController extends Controller
                 ->where('status', 'success')
                 ->exists();
 
-            if (! $hasOtherActiveLog && $log->source_type === 'excel_upload') {
-                $query = GlobalFinancialRecord::query()
-                    ->where('source_type', 'excel_upload');
-
-                if ($log->business_unit_code === 'abc') {
-                    $query->whereIn('business_unit_code', ['abc', 'ccod'])
-                        ->where(function ($q) use ($log) {
-                            $q->where('notes', $log->filename)
-                                ->orWhere('notes', 'like', '%PL Depo ABC%')
-                                ->orWhere('notes', 'like', '%PL Depo CCOD%')
-                                ->orWhere('notes', 'like', '%Neraca Gabungan PT MJSM%');
-                        });
-                } else {
-                    $query->where('business_unit_code', $log->business_unit_code)
-                        ->where(function ($q) use ($log) {
-                            $q->where('notes', $log->filename)
-                                ->orWhereNull('notes');
-                        });
-                }
-
-                $deletedRecordsCount = $query->delete();
-            }
+            $deletedRecordsCount = $this->cleanupIngestionLogRecords($log, $hasOtherActiveLog);
 
             $log->delete();
         });
 
-        if ($log->source_type === 'excel_upload') {
+        if (in_array($log->source_type, ['excel_upload', 'excel_temp'], true)) {
             return back()->with('success', "Riwayat import '{$filename}' ({$businessUnit}) berhasil dihapus beserta ".number_format($deletedRecordsCount, 0, ',', '.').' baris data finansial terkait.');
         }
 
         return back()->with('success', "Riwayat sinkronisasi database untuk unit {$businessUnit} ({$filename}) berhasil dihapus.");
+    }
+
+    /**
+     * Bersihkan baris GlobalFinancialRecord yang terikat pada log upload/sementara Excel.
+     */
+    protected function cleanupIngestionLogRecords(GlobalIngestionLog $log, bool $hasOtherActiveLog): int
+    {
+        if ($hasOtherActiveLog) {
+            return 0;
+        }
+
+        if ($log->source_type === 'excel_temp') {
+            $query = GlobalFinancialRecord::query()
+                ->where('business_unit_code', $log->business_unit_code)
+                ->where('source_type', 'excel_temp');
+
+            $details = is_string($log->details) ? json_decode($log->details, true) : null;
+            if (! empty($details['periods']) && is_array($details['periods'])) {
+                $query->whereIn('period', $details['periods']);
+            }
+            if (! empty($details['entities']) && is_array($details['entities'])) {
+                $query->whereIn('entity_code', $details['entities']);
+            }
+
+            return $query->delete();
+        }
+
+        if ($log->source_type !== 'excel_upload') {
+            return 0;
+        }
+
+        $query = GlobalFinancialRecord::query()
+            ->where('source_type', 'excel_upload');
+
+        if ($log->business_unit_code === 'abc') {
+            $query->whereIn('business_unit_code', ['abc', 'ccod'])
+                ->where(function ($q) use ($log) {
+                    $q->where('notes', $log->filename)
+                        ->orWhere('notes', 'like', '%PL Depo ABC%')
+                        ->orWhere('notes', 'like', '%PL Depo CCOD%')
+                        ->orWhere('notes', 'like', '%Neraca Gabungan PT MJSM%');
+                });
+        } else {
+            $query->where('business_unit_code', $log->business_unit_code)
+                ->where(function ($q) use ($log) {
+                    $q->where('notes', $log->filename)
+                        ->orWhereNull('notes');
+                });
+        }
+
+        return $query->delete();
     }
 
     /**
@@ -1084,5 +1115,253 @@ class GlobalFinanceController extends Controller
         }
 
         return back()->with('success', $msg);
+    }
+
+    /**
+     * Halaman Menu Import Sementara (Data Mentahan / Template Universal Running sebelum Closing).
+     */
+    public function tempImportView(Request $request): View
+    {
+        if (! ($request->user()?->canAccessSyncMenu() ?? true)) {
+            abort(403, 'Akses Ditolak: Fitur import sementara hanya diperuntukkan bagi Super Admin / Developer.');
+        }
+
+        $modes = $this->tempImportService->getSupportedModes();
+        $excelUnits = GlobalBusinessUnit::with('entities')
+            ->where('is_active', true)
+            ->where('data_source', 'excel')
+            ->orderBy('sort_order')
+            ->get();
+
+        $tempLogs = GlobalIngestionLog::query()
+            ->where('source_type', 'excel_temp')
+            ->latest()
+            ->take(25)
+            ->get();
+
+        $activeTempPeriods = GlobalFinancialRecord::query()
+            ->where(function ($q): void {
+                $q->where('source_type', 'excel_temp')
+                    ->orWhere(function ($q2): void {
+                        $q2->where('status', 'running')
+                            ->whereNotIn('source_type', ['database_sync', 'api']);
+                    });
+            })
+            ->selectRaw('business_unit_code, period, report_type, COUNT(*) as row_count, SUM(CASE WHEN category = "revenue" THEN amount ELSE 0 END) as revenue_total')
+            ->groupBy('business_unit_code', 'period', 'report_type')
+            ->orderByDesc('period')
+            ->get();
+
+        return view('finance.temp-import', [
+            'modes' => $modes,
+            'excelUnits' => $excelUnits,
+            'tempLogs' => $tempLogs,
+            'activeTempPeriods' => $activeTempPeriods,
+        ]);
+    }
+
+    /**
+     * Terima potongan file Excel berukuran besar secara bertahap (chunked upload).
+     */
+    public function uploadChunk(Request $request): JsonResponse
+    {
+        if (! ($request->user()?->canAccessSyncMenu() ?? true)) {
+            return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
+        }
+
+        $validated = $request->validate([
+            'upload_id' => 'required|uuid',
+            'filename' => 'required|string|max:255',
+            'chunk_index' => 'required|integer|min:0|max:2000',
+            'total_chunks' => 'required|integer|min:1|max:2000',
+            'total_size' => 'required|integer|min:1|max:'.ChunkedUploadService::MAX_TOTAL_BYTES,
+            'chunk' => 'required|file|max:16384',
+        ]);
+
+        try {
+            $result = $this->chunkedUploadService->handleChunk(
+                (int) ($request->user()?->id ?? 0),
+                $validated['upload_id'],
+                $validated['filename'],
+                (int) $validated['chunk_index'],
+                (int) $validated['total_chunks'],
+                (int) $validated['total_size'],
+                $request->file('chunk')
+            );
+
+            return response()->json(array_merge(['success' => true], $result));
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
+     * Ambil sumber file Excel untuk endpoint /sync (baik upload langsung maupun hasil chunked upload).
+     *
+     * @return array{full_path: string, filename: string, is_chunked: bool, chunk_id: ?string}
+     */
+    protected function resolveSyncExcelSource(Request $request): array
+    {
+        $chunkId = $request->input('chunked_upload_id');
+        if (is_string($chunkId) && $chunkId !== '') {
+            $resolved = $this->chunkedUploadService->resolveAssembledFile(
+                (int) ($request->user()?->id ?? 0),
+                $chunkId
+            );
+
+            return [
+                'full_path' => $resolved['path'],
+                'filename' => $resolved['name'],
+                'is_chunked' => true,
+                'chunk_id' => $chunkId,
+            ];
+        }
+
+        $file = $request->file('file');
+
+        return [
+            'full_path' => $file->getRealPath(),
+            'filename' => $file->getClientOriginalName(),
+            'is_chunked' => false,
+            'chunk_id' => null,
+        ];
+    }
+
+    /**
+     * Pratinjau & agregasi file mentahan / Template Universal menjadi baris akun sementara tanpa menyimpan ke DB.
+     */
+    public function previewTempImport(Request $request): JsonResponse
+    {
+        if (! ($request->user()?->canAccessSyncMenu() ?? true)) {
+            return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
+        }
+
+        $validated = $request->validate([
+            'mode' => 'required|string|in:kandang,aqua,fmcg,dkk,mohala,sangria,universal',
+            'business_unit_code' => 'nullable|string|exists:global_business_units,code',
+            'period' => 'required|date_format:Y-m',
+            'date_from' => 'nullable|date',
+            'date_to' => 'nullable|date',
+            'filter_period' => 'nullable|boolean',
+            'files' => 'required_without:chunked_upload_ids|array',
+            'files.*' => 'required|file|mimes:xlsx,xls,xlsm,csv|max:153600',
+            'chunked_upload_ids' => 'required_without:files|array',
+            'chunked_upload_ids.*' => 'required|uuid',
+        ]);
+
+        @ini_set('memory_limit', '1024M');
+        @set_time_limit(180);
+
+        $userId = (int) ($request->user()?->id ?? 0);
+        $storedFiles = [];
+        $chunkedIds = [];
+        try {
+            foreach ($request->file('files', []) as $uploaded) {
+                $origName = $uploaded->getClientOriginalName();
+                $relPath = $uploaded->storeAs('temp_imports', time().'_'.uniqid().'_'.$origName);
+                $storedFiles[] = [
+                    'rel' => $relPath,
+                    'path' => Storage::path($relPath),
+                    'name' => $origName,
+                ];
+            }
+
+            foreach ((array) ($validated['chunked_upload_ids'] ?? []) as $uid) {
+                $resolved = $this->chunkedUploadService->resolveAssembledFile($userId, (string) $uid);
+                $chunkedIds[] = (string) $uid;
+                $storedFiles[] = [
+                    'rel' => null,
+                    'path' => $resolved['path'],
+                    'name' => $resolved['name'],
+                ];
+            }
+
+            if (empty($storedFiles)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Minimal satu berkas Excel harus dipilih.',
+                ], 422);
+            }
+
+            $preview = $this->tempImportService->previewTempImport(
+                $validated['mode'],
+                array_map(fn (array $f): array => ['path' => $f['path'], 'name' => $f['name']], $storedFiles),
+                [
+                    'business_unit_code' => $validated['business_unit_code'] ?? '',
+                    'period' => $validated['period'],
+                    'date_from' => $validated['date_from'] ?? null,
+                    'date_to' => $validated['date_to'] ?? null,
+                    'filter_period' => $request->boolean('filter_period', false),
+                ]
+            );
+
+            return response()->json([
+                'success' => true,
+                'preview' => $preview,
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        } finally {
+            foreach ($storedFiles as $sf) {
+                if (! empty($sf['rel'])) {
+                    Storage::delete($sf['rel']);
+                }
+            }
+            foreach ($chunkedIds as $uid) {
+                $this->chunkedUploadService->cleanupUpload($userId, $uid);
+            }
+        }
+    }
+
+    /**
+     * Simpan baris pratinjau sementara ke database sebagai status 'running'.
+     */
+    public function commitTempImport(Request $request): JsonResponse
+    {
+        if (! ($request->user()?->canAccessSyncMenu() ?? true)) {
+            return response()->json(['success' => false, 'message' => 'Akses ditolak.'], 403);
+        }
+
+        $validated = $request->validate([
+            'business_unit_code' => 'required|string|exists:global_business_units,code',
+            'filename_label' => 'required|string|max:250',
+            'mode' => 'nullable|string|max:50',
+            'records' => 'required|array|min:1',
+            'records.*.business_unit_code' => 'nullable|string|exists:global_business_units,code',
+            'records.*.entity_code' => 'required|string|max:50',
+            'records.*.period' => 'required|date',
+            'records.*.report_type' => 'required|string|in:pnl,balance_sheet',
+            'records.*.category' => 'required|string|max:50',
+            'records.*.account_code' => 'nullable|string|max:50',
+            'records.*.account_name' => 'required|string|max:255',
+            'records.*.amount' => 'required|numeric',
+            'records.*.notes' => 'nullable|string|max:500',
+        ]);
+
+        try {
+            $res = $this->tempImportService->commitTempRecords(
+                $validated['business_unit_code'],
+                $validated['records'],
+                $validated['filename_label'],
+                ['mode' => $validated['mode'] ?? 'temp']
+            );
+
+            return response()->json([
+                'success' => true,
+                'message' => "Berhasil menyimpan {$res['records_inserted']} akun sementara (status: running) untuk unit ".strtoupper($validated['business_unit_code']).'.',
+                'result' => $res,
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        }
     }
 }
