@@ -250,7 +250,7 @@
                                             <span>{{ $item->account_name }}</span>
                                             @if($isSkeleton)
                                             <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">Template</span>
-                                            @elseif(($item->source_type ?? '') === 'excel_temp' || ($item->status ?? '') === 'running')
+                                            @elseif(($item->source_type ?? '') === 'excel_temp' || (($item->status ?? '') === 'running' && !in_array(($item->source_type ?? ''), ['database_sync', 'api'], true)))
                                             <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
                                             @elseif(($item->source_type ?? '') === 'manual')
                                             <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Manual</span>
@@ -334,8 +334,8 @@
                                                 <span>{{ $item->account_name }}</span>
                                                 @if($isSkeleton)
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">Template</span>
-                                                @elseif(($item->source_type ?? '') === 'excel_temp' || ($item->status ?? '') === 'running')
-                                            <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                                                @elseif(($item->source_type ?? '') === 'excel_temp' || (($item->status ?? '') === 'running' && !in_array(($item->source_type ?? ''), ['database_sync', 'api'], true)))
+                                                <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
                                             @elseif(($item->source_type ?? '') === 'manual')
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Manual</span>
                                                 @endif
@@ -397,8 +397,8 @@
                                                 <span>{{ $item->account_name }}</span>
                                                 @if($isSkeleton)
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">Template</span>
-                                                @elseif(($item->source_type ?? '') === 'excel_temp' || ($item->status ?? '') === 'running')
-                                            <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
+                                                @elseif(($item->source_type ?? '') === 'excel_temp' || (($item->status ?? '') === 'running' && !in_array(($item->source_type ?? ''), ['database_sync', 'api'], true)))
+                                                <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Sementara</span>
                                             @elseif(($item->source_type ?? '') === 'manual')
                                                 <span class="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-[#fef9c3] text-[#713f12] border border-[#fde047]">Manual</span>
                                                 @endif

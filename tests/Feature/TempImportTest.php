@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\GlobalBusinessUnit;
+use App\Models\GlobalFinancialRecord;
 use App\Models\GlobalIngestionLog;
 use App\Models\User;
 use App\Models\UserBusinessUnit;
@@ -812,6 +813,36 @@ class TempImportTest extends TestCase
             ->assertJsonPath('preview.mode', 'abc')
             ->assertJsonPath('preview.business_unit_code', 'abc');
         $this->assertEquals(2500000.0, $resAbc->json('preview.summary.revenue'));
+    }
+
+    public function test_database_sync_records_are_not_labeled_sementara_even_when_status_is_running(): void
+    {
+        GlobalBusinessUnit::firstOrCreate(
+            ['code' => 'iqos'],
+            ['name' => 'IQOS', 'data_source' => 'database', 'sort_order' => 16, 'is_active' => true]
+        );
+
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'iqos',
+            'entity_code' => 'IQOS_RETAIL',
+            'period' => '2026-11-01',
+            'report_type' => 'pnl',
+            'category' => 'revenue',
+            'account_code' => '4001',
+            'account_name' => 'Penjualan Reguler Retail Store',
+            'amount' => 12500000,
+            'status' => 'running',
+            'source_type' => 'database_sync',
+        ]);
+
+        $pnlResp = $this->actingAs($this->superAdmin)->get(route('finance.pnl', [
+            'business_unit' => 'iqos',
+            'period' => '2026-11-01',
+        ]));
+
+        $pnlResp->assertOk()
+            ->assertDontSee('November 2026 (Sementara)')
+            ->assertSee('November 2026');
     }
 
     /**

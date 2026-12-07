@@ -170,13 +170,17 @@ class ConsolidationReportService
                 ->when($businessUnitCode !== null, fn ($q) => $q->where('business_unit_code', $businessUnitCode))
                 ->when($businessUnitCode === null && $allowedBuCodes !== null, fn ($q) => $q->whereIn('business_unit_code', $allowedBuCodes))
                 ->where('report_type', $reportType)
-                ->whereIn('period', $populatedPeriods)
-                ->where('status', '!=', 'running')
                 ->where('source_type', '!=', 'excel_temp')
+                ->where(function ($q): void {
+                    $q->where('status', '!=', 'running')
+                        ->orWhereIn('source_type', ['database_sync', 'api']);
+                })
                 ->select('period')
                 ->distinct()
                 ->pluck('period')
                 ->map(fn ($d) => Carbon::parse($d)->format('Y-m-d'))
+                ->unique()
+                ->values()
                 ->all();
         }
         $finalLookup = array_flip($finalPeriods);
@@ -839,12 +843,23 @@ class ConsolidationReportService
     }
 
     /**
-     * Cek apakah koleksi baris berisi data sementara (running / excel_temp).
+     * Cek apakah koleksi baris berisi data sementara dari menu Import Sementara (mengecualikan sync API/database eksternal).
      *
      * @param  Collection<int, mixed>  $records
      */
     protected function hasRunningTempRecords(Collection $records): bool
     {
-        return $records->contains(fn ($r): bool => ($r->status ?? 'final') === 'running' || ($r->source_type ?? '') === 'excel_temp');
+        return $records->contains(function ($r): bool {
+            $sourceType = (string) ($r->source_type ?? '');
+            if ($sourceType === 'excel_temp') {
+                return true;
+            }
+
+            if (in_array($sourceType, ['database_sync', 'api'], true)) {
+                return false;
+            }
+
+            return ($r->status ?? 'final') === 'running';
+        });
     }
 }
