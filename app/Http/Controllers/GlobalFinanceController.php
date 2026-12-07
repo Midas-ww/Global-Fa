@@ -1240,14 +1240,14 @@ class GlobalFinanceController extends Controller
         }
 
         $validated = $request->validate([
-            'mode' => 'required|string|in:kandang,aqua,fmcg,dkk,mohala,sangria,universal',
+            'mode' => 'required|string|in:kandang,aqua,fmcg,dkk,mohala,sangria,abc,ccod,universal',
             'business_unit_code' => 'nullable|string|exists:global_business_units,code',
             'period' => 'required|date_format:Y-m',
             'date_from' => 'nullable|date',
             'date_to' => 'nullable|date',
             'filter_period' => 'nullable|boolean',
             'files' => 'required_without:chunked_upload_ids|array',
-            'files.*' => 'required|file|mimes:xlsx,xls,xlsm,csv|max:153600',
+            'files.*' => 'required|file|mimes:xlsx,xls,xlsm,csv,zip|max:153600',
             'chunked_upload_ids' => 'required_without:files|array',
             'chunked_upload_ids.*' => 'required|uuid',
         ]);

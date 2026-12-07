@@ -42,7 +42,7 @@ class ChunkedUploadService
 
         $safeFilename = $this->sanitizeFilename($rawFilename);
         $ext = strtolower(pathinfo($safeFilename, PATHINFO_EXTENSION));
-        if (! in_array($ext, ['xlsx', 'xls', 'xlsm', 'csv'], true)) {
+        if (! in_array($ext, ['xlsx', 'xls', 'xlsm', 'csv', 'zip'], true)) {
             throw new \InvalidArgumentException('Ekstensi file tidak didukung untuk upload bertahap.');
         }
 
@@ -217,11 +217,11 @@ class ChunkedUploadService
             throw new \RuntimeException("Ukuran file gabungan ({$actualSize} B) tidak sesuai file asli ({$expectedSize} B).");
         }
 
-        if (in_array($ext, ['xlsx', 'xlsm'], true)) {
+        if (in_array($ext, ['xlsx', 'xlsm', 'zip'], true)) {
             $zip = new ZipArchive;
             if ($zip->open($assembledPath) !== true) {
                 File::deleteDirectory($dir);
-                throw new \RuntimeException('File XLSX terdeteksi korup setelah digabung (arsip ZIP tidak dapat dibuka). Silakan upload ulang.');
+                throw new \RuntimeException('File '.strtoupper($ext).' terdeteksi korup setelah digabung (arsip ZIP tidak dapat dibuka). Silakan upload ulang.');
             }
             $zip->close();
         }

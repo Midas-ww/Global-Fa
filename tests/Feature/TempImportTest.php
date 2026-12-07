@@ -41,7 +41,9 @@ class TempImportTest extends TestCase
             ['code' => 'kandang', 'name' => 'Kandang', 'sort_order' => 6],
             ['code' => 'mohala', 'name' => 'Mohala', 'sort_order' => 11],
             ['code' => 'sangria', 'name' => 'Sangria', 'sort_order' => 12],
-            ['code' => 'dkk', 'name' => 'Café DKK', 'sort_order' => 13],
+            ['code' => 'ccod', 'name' => 'CCOD', 'sort_order' => 13],
+            ['code' => 'abc', 'name' => 'ABC', 'sort_order' => 14],
+            ['code' => 'dkk', 'name' => 'Café DKK', 'sort_order' => 15],
         ] as $bu) {
             GlobalBusinessUnit::firstOrCreate(
                 ['code' => $bu['code']],
@@ -609,6 +611,183 @@ class TempImportTest extends TestCase
             'mode' => 'fmcg',
             'records' => $res->json('preview.records'),
         ])->assertOk();
+    }
+
+    public function test_abc_data_master_zip_filters_period_merges_channels_and_excludes_cancelled(): void
+    {
+        $zipPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('abc_master_').'.zip';
+        $zip = new \ZipArchive;
+        $zip->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+
+        $salesHeader = "invoice_date,pod_date,invoice_number,sales_order_number,outlet_code,outlet_name,category_code,category_name,rep_code,product_business_group,product_code,product_description,invoice_quantity_ctn,invoice_quantity_ea,original_amount,discount_amount,earnings_before_tax,tax_amount,net_amount,price_group_variance_value,remarks,invoice_status\n";
+        $zip->addFromString(
+            '2026 11 MJSM Data Master All Depo/SMG GT/sales inv.csv',
+            $salesHeader
+            ."2026-11-05,2026-11-06,IN-1,SO-1,O1,TOKO 1,CAT,CAT,S1,GRP,SKU1,ABC KCP,1,0,1100,100,1000000.00,110000,1110000,0,,Closed\n"
+            ."2026-11-06,2026-11-06,IN-2,SO-2,O1,TOKO 1,CAT,CAT,S1,GRP,SKU1,ABC KCP,1,0,500,0,500000.00,55000,555000,0,,Cancelled\n"
+            ."2026-10-28,2026-10-29,IN-0,SO-0,O1,TOKO 1,CAT,CAT,S1,GRP,SKU1,ABC KCP,1,0,900,0,900000.00,99000,999000,0,,Closed\n"
+        );
+        $zip->addFromString(
+            '2026 11 MJSM Data Master All Depo/SMG MT/sales inv mt.csv',
+            $salesHeader."2026-11-10,2026-11-11,IN-3,SO-3,O2,TOKO 2,CAT,CAT,S2,GRP,SKU2,ABC SAM,1,0,500,0,500000.00,55000,555000,0,,Closed\n"
+        );
+        $retHeader = "grn_date,grn_number,invoice_number,credit_note_number,outlet_code,outlet_name,category_code,category_name,rep_code,product_business_group,product_code,product_description,quantity_ctn,quantity_ea,return_code,gross_amount,tax_amount,net_amount\n";
+        $zip->addFromString(
+            '2026 11 MJSM Data Master All Depo/SKH/MR001 - RETUR.csv',
+            $retHeader
+            ."2026-11-12,GRN1,IN-9,CN-1,O3,TOKO 3,CAT,CAT,S3,GRP,SKU3,ABC RET,1,0,202,250000.00,27500,277500.00\n"
+            ."2026-10-15,GRN0,IN-8,CN-0,O3,TOKO 3,CAT,CAT,S3,GRP,SKU3,ABC RET,1,0,202,99000.00,10890,109890.00\n"
+        );
+        $zip->close();
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'abc',
+            'period' => '2026-11',
+            'files' => [
+                new UploadedFile($zipPath, '2026 11 MJSM Data Master All Depo.zip', 'application/zip', null, true),
+            ],
+        ]);
+        @unlink($zipPath);
+
+        $res->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('preview.business_unit_code', 'abc')
+            ->assertJsonPath('preview.period', '2026-11-01');
+
+        // ABC_SMG = 1,000,000 (GT) + 500,000 (MT) = 1,500,000 (Cancelled & Oct ignored)
+        // ABC_SKH = -250,000 (Oct ignored) -> Net = 1,250,000
+        $this->assertEquals(1250000.0, $res->json('preview.summary.revenue'));
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'abc',
+            'filename_label' => '2026 11 MJSM Data Master All Depo.zip',
+            'mode' => 'abc',
+            'records' => $res->json('preview.records'),
+        ])->assertOk();
+
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'abc',
+            'entity_code' => 'ABC_SMG',
+            'period' => '2026-11-01',
+            'account_code' => '4000-01-01',
+            'amount' => 1500000,
+            'status' => 'running',
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'abc',
+            'entity_code' => 'ABC_SKH',
+            'period' => '2026-11-01',
+            'account_code' => '4000-04-01',
+            'amount' => -250000,
+            'status' => 'running',
+        ]);
+    }
+
+    public function test_ccod_data_master_nested_zip_deduplicates_and_supports_chunked_zip_upload(): void
+    {
+        $salesCsvHdr = '"Distributor Code","Distributor Name","Invoice Number","Invoice Date","Invoice Cancel Reason","Transaction Type","Outlet Code","Outlet Name","Article Code","Article Name","Article Total Discount","Article Total Amount"'."\n";
+        $purchaseListSalesHdr = '"Distributor Code","Distributor Name","Invoice Date","Invoice Number","Outlet Code","Outlet Name","Article Code","Article Name","Article Total Amount","Total Disc","Transaction Type","Invoice Cancellation Reason"'."\n";
+        $grnHdr = '"Distributor Code","Distributor Name","Purchase Invoice No","GRN Date","Document Date","Item Code","Item Name","Total Amount","DPP","PPN"'."\n";
+
+        $bdgZipPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('bdg_').'.zip';
+        $zBdg = new \ZipArchive;
+        $zBdg->open($bdgZipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        $zBdg->addFromString('Sales Invoice List November.csv', $salesCsvHdr.'"7308338","CCOD CIBIRU","INV-1","10-Nov-2026","Not Cancelled","Sales Invoice","O1","TOKO A","9701","ADES","0","1110000"'."\n");
+        $zBdg->addFromString('Sales Invoice CCOD cibiru BDG Nov 26.csv', $salesCsvHdr
+            .'"7308338","CCOD CIBIRU","INV-1","10-Nov-2026","Not Cancelled","Sales Invoice","O1","TOKO A","9701","ADES","0","1110000"'."\n"
+            .'"7308338","CCOD CIBIRU","INV-2","12-Nov-2026","Not Cancelled","Sales Invoice","O2","TOKO B","9702","COLA","0","2220000"'."\n"
+            .'"7308338","CCOD CIBIRU","INV-0","25-Oct-2026","Not Cancelled","Sales Invoice","O1","TOKO A","9701","ADES","0","999000"'."\n");
+        $zBdg->addFromString('Purchase Invoice List November.csv', $purchaseListSalesHdr.'"7308338","CCOD CIBIRU","10-Nov-2026","INV-1","O1","TOKO A","9701","ADES","1110000","0","Sales Invoice","Not Cancelled"'."\n");
+        $zBdg->addFromString('Purchase Invoice CCOD Cibiru BDG Nov 26.csv', $grnHdr.'"7308338","CCOD CIBIRU","6035","05-11-2026","04-11-2026","9701","ADES","5550000","5000000","550000"'."\n");
+        $zBdg->close();
+
+        $smgZipPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('smg_').'.zip';
+        $zSmg = new \ZipArchive;
+        $zSmg->open($smgZipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        $zSmg->addFromString('CLOSINGAN CCOD TUGU KENDAL_NOVEMBER 2026/COLA/CCID_test.csv', $salesCsvHdr
+            .'"7302190","CCOD TUGU KENDAL","SIV-1","11-Nov-26","Not Cancelled","Sales Invoice","O9","TOKO Z","9710","SPRITE","0","1110000"'."\n"
+            .'"7302190","CCOD TUGU KENDAL","SIV-2","12-Nov-26","Duplicate Order","Sales Invoice","O9","TOKO Z","9710","SPRITE","0","888000"'."\n");
+        $zSmg->close();
+
+        $mglXlsxPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['Distributor Code', 'Distributor Name', 'Invoice Number', 'Invoice Date', 'Invoice Cancel Reason', 'Transaction Type', 'Outlet Code', 'Article Code', 'Article Total Amount'], null, 'A1');
+            $ws->fromArray(['7309', 'CCOD MAGELANG', 'MGL-1', '15-Nov-2026', 'Not Cancelled', 'Sales Invoice', 'O5', '9705', 1110000], null, 'A2');
+        }, 'SALES INVOICE LIST BULAN NOVEMBER 2026.xlsx');
+
+        $outerZipPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('mjsm_ccod_').'.zip';
+        $zOut = new \ZipArchive;
+        $zOut->open($outerZipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        $zOut->addFile($bdgZipPath, '2026 11 MJSM Data Master All Depo/CCOD Cibiru BANDUNG.zip');
+        $zOut->addFile($smgZipPath, '2026 11 MJSM Data Master All Depo/CCOD Kenda; SEMARANG.zip');
+        $zOut->addFile($mglXlsxPath, '2026 11 MJSM Data Master All Depo/CCOD MAGELANG/CLOSING/SALES INVOICE LIST BULAN NOVEMBER 2026.xlsx');
+        $zOut->close();
+
+        $rawBytes = (string) file_get_contents($outerZipPath);
+        $uploadId = '33333333-3333-4333-8333-333333333333';
+        $zipChunkTmp = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('zchunk_').'.part';
+        file_put_contents($zipChunkTmp, $rawBytes);
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.uploads.chunk'), [
+            'upload_id' => $uploadId,
+            'filename' => '2026 11 MJSM Data Master All Depo.zip',
+            'chunk_index' => 0,
+            'total_chunks' => 1,
+            'total_size' => strlen($rawBytes),
+            'chunk' => new UploadedFile($zipChunkTmp, 'mism.zip.part', 'application/octet-stream', null, true),
+        ])->assertOk()->assertJsonPath('completed', true);
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'ccod',
+            'period' => '2026-11',
+            'chunked_upload_ids' => [$uploadId],
+        ]);
+
+        @unlink($bdgZipPath);
+        @unlink($smgZipPath);
+        @unlink($mglXlsxPath);
+        @unlink($outerZipPath);
+        @unlink($zipChunkTmp);
+
+        $res->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('preview.business_unit_code', 'ccod');
+
+        // BDG: INV-1 (1,110,000 deduped across 3 files) + INV-2 (2,220,000) = 3,330,000 -> DPP 3,000,000
+        // SMG: SIV-1 = 1,110,000 (cancelled SIV-2 excluded) -> DPP 1,000,000
+        // MGL: MGL-1 = 1,110,000 -> DPP 1,000,000
+        // Total DPP = 5,000,000
+        $this->assertEquals(5000000.0, $res->json('preview.summary.revenue'));
+        $this->assertDirectoryDoesNotExist(storage_path("app/private/chunk_uploads/{$this->superAdmin->id}/{$uploadId}"));
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'ccod',
+            'filename_label' => '2026 11 MJSM Data Master All Depo.zip',
+            'mode' => 'ccod',
+            'records' => $res->json('preview.records'),
+        ])->assertOk();
+
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'ccod',
+            'entity_code' => 'CCOD_BDG',
+            'period' => '2026-11-01',
+            'amount' => 3000000,
+            'status' => 'running',
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'ccod',
+            'entity_code' => 'CCOD_SMG',
+            'period' => '2026-11-01',
+            'amount' => 1000000,
+            'status' => 'running',
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'ccod',
+            'entity_code' => 'CCOD_MGL',
+            'period' => '2026-11-01',
+            'amount' => 1000000,
+            'status' => 'running',
+        ]);
     }
 
     /**

@@ -151,7 +151,7 @@
                 </div>
 
                 <!-- Hidden native picker dipakai bersama oleh Mode Biasa & Mode Basket -->
-                <input type="file" id="tempFilesInput" name="files[]" accept=".xlsx,.xls,.xlsm,.csv" multiple class="hidden"
+                <input type="file" id="tempFilesInput" name="files[]" accept=".xlsx,.xls,.xlsm,.csv,.zip" multiple class="hidden"
                     onchange="handleIncomingTempFiles(this.files)">
 
                 <!-- PANEL 1: MODE IMPORT BIASA -->
@@ -559,6 +559,16 @@ const TEMP_MODE_HINTS = {
         multi: true,
         headline: 'Pilih KAS BESAR HO SANGRIA RESTO.xlsx (+ opsional Mutasi Bank Mba Vio)',
         hint: 'Mengambil omset harian sheet PENDAPATAN, belanja Mba Ulil (COGS), & biaya KAS BESAR; wadah Mutasi Bank siap menyusul'
+    },
+    abc: {
+        multi: true,
+        headline: 'Pilih .zip MJSM Data Master All Depo atau CSV Sales & Return ABC',
+        hint: 'Otomatis menyaring periode terpilih, menggabungkan GT/MT/F per depo resmi ABC, & mengecualikan nota batal'
+    },
+    ccod: {
+        multi: true,
+        headline: 'Pilih .zip MJSM Data Master All Depo / .zip cabang / .csv / .xlsx CCOD',
+        hint: 'Otomatis mendeteksi skema Sales Outlet, membagi DPP ÷ 1,11, menyaring periode terpilih, & anti-duplikat (mis. Cibiru/Tegal)'
     },
     universal: {
         multi: false,

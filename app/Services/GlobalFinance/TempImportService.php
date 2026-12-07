@@ -78,6 +78,22 @@ class TempImportService
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
+            'abc' => [
+                'code' => 'abc',
+                'business_unit_code' => 'abc',
+                'title' => 'ABC / Heinz (Data Master Depo)',
+                'subtitle' => 'Upload .zip Data Master All Depo atau CSV Sales Invoice & Return Outlet per depo',
+                'accepts_multiple' => true,
+                'supports_date_range' => false,
+            ],
+            'ccod' => [
+                'code' => 'ccod',
+                'business_unit_code' => 'ccod',
+                'title' => 'CCOD / Coca-Cola (Data Master)',
+                'subtitle' => 'Upload .zip Data Master All Depo / per cabang CCOD (.zip, .csv, .xlsx) — anti-duplikat',
+                'accepts_multiple' => true,
+                'supports_date_range' => false,
+            ],
             'universal' => [
                 'code' => 'universal',
                 'business_unit_code' => null,
@@ -118,6 +134,8 @@ class TempImportService
             'dkk' => $this->previewDkkFiles($files, $targetPeriod, $dateFrom, $dateTo),
             'mohala' => $this->previewMbaVioUnitFiles('mohala', 'MOHALA', $files, $targetPeriod, $dateFrom, $dateTo),
             'sangria' => $this->previewMbaVioUnitFiles('sangria', 'SANGRIA', $files, $targetPeriod, $dateFrom, $dateTo),
+            'abc' => $this->previewAbcMasterFiles($files, $targetPeriod),
+            'ccod' => $this->previewCcodMasterFiles($files, $targetPeriod),
             'universal' => $this->previewUniversalTemplate(
                 $files[0],
                 (string) ($options['business_unit_code'] ?? '')
@@ -925,6 +943,476 @@ class TempImportService
             ],
             'records' => array_values($aggregated),
         ];
+    }
+
+    /**
+     * Pratinjau data master mentahan ABC / Heinz (Sales Invoice DPP & Return Outlet per depo).
+     *
+     * @param  array<int, array{path: string, name: string}>  $files
+     * @return array<string, mixed>
+     */
+    protected function previewAbcMasterFiles(array $files, string $targetPeriod): array
+    {
+        $targetYm = substr($targetPeriod, 0, 7);
+        $entityTotals = [];
+        $seenHashes = [];
+        $processedFiles = 0;
+
+        $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
+            $targetYm,
+            &$entityTotals,
+            &$seenHashes,
+            &$processedFiles
+        ): void {
+            if ($ext !== 'csv' || str_contains(strtoupper($virtualPath), 'CCOD')) {
+                return;
+            }
+
+            $hash = hash_file('sha256', $localPath);
+            if ($hash !== false) {
+                if (isset($seenHashes[$hash])) {
+                    return;
+                }
+                $seenHashes[$hash] = true;
+            }
+
+            $fp = fopen($localPath, 'rb');
+            if ($fp === false) {
+                return;
+            }
+
+            try {
+                $delimiter = $this->detectCsvDelimiter($fp);
+                $rawHeader = fgetcsv($fp, 0, $delimiter, '"', '\\');
+                if (! is_array($rawHeader) || empty($rawHeader)) {
+                    return;
+                }
+                $hdrMap = $this->normalizeCsvHeaderMap($rawHeader);
+
+                $isSales = isset($hdrMap['invoice_number'], $hdrMap['earnings_before_tax'], $hdrMap['invoice_date']);
+                $isReturn = isset($hdrMap['grn_date'], $hdrMap['credit_note_number'], $hdrMap['gross_amount']);
+                if (! $isSales && ! $isReturn) {
+                    return;
+                }
+
+                $entityCode = $this->resolveAbcEntityFromPath($virtualPath);
+                $processedFiles++;
+
+                if (! isset($entityTotals[$entityCode])) {
+                    $entityTotals[$entityCode] = ['sales_ebt' => 0.0, 'ret_gross' => 0.0, 'sales_rows' => 0, 'ret_rows' => 0];
+                }
+
+                while (($row = fgetcsv($fp, 0, $delimiter, '"', '\\')) !== false) {
+                    if ($isSales) {
+                        if ($this->extractYearMonthFast((string) ($row[$hdrMap['invoice_date']] ?? '')) !== $targetYm) {
+                            continue;
+                        }
+                        $status = strtolower(trim((string) ($row[$hdrMap['invoice_status'] ?? -1] ?? '')));
+                        if (in_array($status, ['cancelled', 'canceled', 'void'], true)) {
+                            continue;
+                        }
+                        $entityTotals[$entityCode]['sales_ebt'] += $this->cleanNumeric($row[$hdrMap['earnings_before_tax']] ?? 0);
+                        $entityTotals[$entityCode]['sales_rows']++;
+                    } else {
+                        if ($this->extractYearMonthFast((string) ($row[$hdrMap['grn_date']] ?? '')) !== $targetYm) {
+                            continue;
+                        }
+                        $entityTotals[$entityCode]['ret_gross'] += abs($this->cleanNumeric($row[$hdrMap['gross_amount']] ?? 0));
+                        $entityTotals[$entityCode]['ret_rows']++;
+                    }
+                }
+            } finally {
+                fclose($fp);
+            }
+        });
+
+        ksort($entityTotals);
+        $aggregated = [];
+        $filesSummary = [];
+        foreach ($entityTotals as $entityCode => $totals) {
+            if (abs($totals['sales_ebt']) >= 0.01) {
+                $this->addAggregated($aggregated, 'abc', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-01-01', 'Penjualan ABC (DPP Sementara)', $totals['sales_ebt'], "Data Master ABC ({$targetYm})");
+            }
+            if (abs($totals['ret_gross']) >= 0.01) {
+                $this->addAggregated($aggregated, 'abc', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-04-01', 'Retur Outlet ABC (Sementara)', -$totals['ret_gross'], "Data Master ABC ({$targetYm})");
+            }
+            if ($totals['sales_rows'] > 0 || $totals['ret_rows'] > 0) {
+                $filesSummary[] = "{$entityCode}: {$totals['sales_rows']} baris penjualan, {$totals['ret_rows']} baris retur ({$targetYm}).";
+            }
+        }
+
+        if (empty($aggregated)) {
+            throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
+        }
+
+        return [
+            'mode' => 'abc',
+            'business_unit_code' => 'abc',
+            'period' => $targetPeriod,
+            'date_range' => null,
+            'files_summary' => $filesSummary,
+            'info' => [
+                "Otomatis tersaring ke periode {$targetYm}, mengecualikan nota berstatus Cancelled/Void, dan menggabungkan channel GT/MT/F per depo resmi ABC.",
+            ],
+            'warnings' => [
+                'Data Master hanya berisi Penjualan & Retur Outlet (Pendapatan Usaha DPP). HPP akuntansi final & Biaya Operasional (BKU) belum tersedia pada arsip ini.',
+            ],
+            'records' => array_values($aggregated),
+        ];
+    }
+
+    /**
+     * Pratinjau data master mentahan CCOD / Coca-Cola (.zip gabungan, .zip cabang, .csv, atau .xlsx) dengan deduplikasi invoice.
+     *
+     * @param  array<int, array{path: string, name: string}>  $files
+     * @return array<string, mixed>
+     */
+    protected function previewCcodMasterFiles(array $files, string $targetPeriod): array
+    {
+        $targetYm = substr($targetPeriod, 0, 7);
+        $entityTotals = [];
+        $seenLines = [];
+        $dedupSkipped = 0;
+
+        $consumeSalesRow = function (string $entityCode, array $hdrMap, array $row) use (
+            $targetYm,
+            &$entityTotals,
+            &$seenLines,
+            &$dedupSkipped
+        ): void {
+            $cancel = strtolower(trim((string) ($row[$hdrMap['invoice cancel reason'] ?? -1] ?? ($row[$hdrMap['invoice cancellation reason'] ?? -1] ?? ''))));
+            if ($cancel !== '' && ! in_array($cancel, ['not cancelled', 'not canceled'], true)) {
+                return;
+            }
+            $txType = strtolower(trim((string) ($row[$hdrMap['transaction type'] ?? -1] ?? '')));
+            if ($txType !== '' && str_contains($txType, 'cancel')) {
+                return;
+            }
+
+            if ($this->extractYearMonthFast((string) ($row[$hdrMap['invoice date']] ?? '')) !== $targetYm) {
+                return;
+            }
+
+            $invNo = trim((string) ($row[$hdrMap['invoice number']] ?? ''));
+            $artCode = trim((string) ($row[$hdrMap['article code'] ?? -1] ?? ''));
+            $amt = $this->cleanNumeric($row[$hdrMap['article total amount']] ?? 0);
+            $dedupKey = "{$targetYm}|{$entityCode}|{$invNo}|{$artCode}|{$txType}|".round($amt, 2);
+
+            if (isset($seenLines[$dedupKey])) {
+                $dedupSkipped++;
+
+                return;
+            }
+            $seenLines[$dedupKey] = true;
+
+            if (! isset($entityTotals[$entityCode])) {
+                $entityTotals[$entityCode] = ['raw_amt' => 0.0, 'rows' => 0];
+            }
+            $entityTotals[$entityCode]['raw_amt'] += $amt;
+            $entityTotals[$entityCode]['rows']++;
+        };
+
+        $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
+            $consumeSalesRow
+        ): void {
+            if (! in_array($ext, ['csv', 'xlsx'], true)) {
+                return;
+            }
+
+            if ($ext === 'csv') {
+                $fp = fopen($localPath, 'rb');
+                if ($fp === false) {
+                    return;
+                }
+                try {
+                    $delimiter = $this->detectCsvDelimiter($fp);
+                    $rawHeader = fgetcsv($fp, 0, $delimiter, '"', '\\');
+                    if (! is_array($rawHeader) || empty($rawHeader)) {
+                        return;
+                    }
+                    $hdrMap = $this->normalizeCsvHeaderMap($rawHeader);
+                    if (! $this->isCcodOutletSalesHeader($hdrMap)) {
+                        return;
+                    }
+
+                    $entityCode = $this->resolveCcodEntityFromPath($virtualPath);
+                    while (($row = fgetcsv($fp, 0, $delimiter, '"', '\\')) !== false) {
+                        $consumeSalesRow($entityCode, $hdrMap, $row);
+                    }
+                } finally {
+                    fclose($fp);
+                }
+            } elseif (stripos(basename($virtualPath), 'sales') !== false || stripos(basename($virtualPath), 'penjualan') !== false) {
+                $hdrMap = null;
+                $isValidSchema = false;
+                $entityCode = $this->resolveCcodEntityFromPath($virtualPath);
+
+                $this->streamXlsxSheet($localPath, function (array $row, int $rowNum) use (
+                    &$hdrMap,
+                    &$isValidSchema,
+                    $entityCode,
+                    $consumeSalesRow
+                ): bool {
+                    if ($rowNum === 1) {
+                        $hdrMap = $this->normalizeCsvHeaderMap($row);
+                        $isValidSchema = $this->isCcodOutletSalesHeader($hdrMap);
+
+                        return $isValidSchema;
+                    }
+                    if ($isValidSchema && $hdrMap !== null) {
+                        $consumeSalesRow($entityCode, $hdrMap, $row);
+                    }
+
+                    return true;
+                });
+            }
+        });
+
+        ksort($entityTotals);
+        $aggregated = [];
+        $filesSummary = [];
+        foreach ($entityTotals as $entityCode => $totals) {
+            if (abs($totals['raw_amt']) >= 0.01) {
+                $dpp = round($totals['raw_amt'] / 1.11, 2);
+                $note = 'DPP (= Total Nota Rp '.number_format($totals['raw_amt'], 0, ',', '.')." / 1,11), dedup {$targetYm}";
+                $this->addAggregated($aggregated, 'ccod', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-01-01', 'Penjualan CCOD (DPP Sementara)', $dpp, $note);
+            }
+            $filesSummary[] = "{$entityCode}: {$totals['rows']} baris nota unik ({$targetYm}).";
+        }
+
+        if (empty($aggregated)) {
+            throw new \InvalidArgumentException("Tidak ditemukan faktur penjualan outlet CCOD pada periode {$targetYm}.");
+        }
+
+        return [
+            'mode' => 'ccod',
+            'business_unit_code' => 'ccod',
+            'period' => $targetPeriod,
+            'date_range' => null,
+            'files_summary' => $filesSummary,
+            'info' => [
+                "Otomatis menyaring skema Sales Outlet (mengabaikan GRN beli pabrik), membagi DPP ÷ 1,11 (non-PPN), memfilter periode {$targetYm}, dan membuang {$dedupSkipped} baris duplikat.",
+            ],
+            'warnings' => [
+                'Data Master CCOD hanya berisi Penjualan (Pendapatan Usaha DPP). HPP & Biaya Operasional belum tersedia pada arsip ini.',
+            ],
+            'records' => array_values($aggregated),
+        ];
+    }
+
+    /**
+     * Telusuri berkas unggahan (termasuk .zip bertingkat) secara seragam dan bersihkan file sementara.
+     *
+     * @param  array<int, array{path: string, name: string}>  $files
+     */
+    protected function collectRawStreamsFromInputs(array $files, callable $onFile, int $depth = 0): void
+    {
+        foreach ($files as $file) {
+            $path = $file['path'];
+            $name = $file['name'];
+            $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+
+            if ($ext === 'zip' && $depth < 3) {
+                $zip = new ZipArchive;
+                if ($zip->open($path) !== true) {
+                    continue;
+                }
+
+                try {
+                    for ($i = 0; $i < $zip->numFiles; $i++) {
+                        $entryName = $zip->getNameIndex($i);
+                        if ($entryName === false || str_ends_with($entryName, '/')) {
+                            continue;
+                        }
+                        $entryExt = strtolower(pathinfo($entryName, PATHINFO_EXTENSION));
+                        if (! in_array($entryExt, ['csv', 'xlsx', 'xls', 'zip'], true)) {
+                            continue;
+                        }
+
+                        $stream = $zip->getStream($entryName);
+                        if ($stream === false) {
+                            continue;
+                        }
+
+                        $tmpBase = tempnam(sys_get_temp_dir(), 'mjsm_');
+                        if ($tmpBase === false) {
+                            fclose($stream);
+
+                            continue;
+                        }
+                        $tmpPath = $tmpBase.'.'.$entryExt;
+                        @unlink($tmpBase);
+
+                        $out = fopen($tmpPath, 'wb');
+                        if ($out === false) {
+                            fclose($stream);
+
+                            continue;
+                        }
+                        stream_copy_to_stream($stream, $out);
+                        fclose($out);
+                        fclose($stream);
+
+                        $virtualPath = "{$name}/{$entryName}";
+                        try {
+                            if ($entryExt === 'zip') {
+                                $this->collectRawStreamsFromInputs([['path' => $tmpPath, 'name' => $virtualPath]], $onFile, $depth + 1);
+                            } else {
+                                $onFile($virtualPath, $tmpPath, $entryExt);
+                            }
+                        } finally {
+                            @unlink($tmpPath);
+                        }
+                    }
+                } finally {
+                    $zip->close();
+                }
+            } else {
+                $onFile($name, $path, $ext);
+            }
+        }
+    }
+
+    /**
+     * @param  resource  $fp
+     */
+    protected function detectCsvDelimiter($fp): string
+    {
+        $firstLine = fgets($fp);
+        rewind($fp);
+        if ($firstLine === false) {
+            return ',';
+        }
+
+        return substr_count($firstLine, ';') > substr_count($firstLine, ',') ? ';' : ',';
+    }
+
+    /**
+     * @param  array<int, mixed>  $rawHeader
+     * @return array<string, int>
+     */
+    protected function normalizeCsvHeaderMap(array $rawHeader): array
+    {
+        $map = [];
+        foreach ($rawHeader as $colIdx => $label) {
+            $clean = strtolower(trim((string) preg_replace('/^\xEF\xBB\xBF/', '', (string) $label)));
+            if ($clean !== '' && ! isset($map[$clean])) {
+                $map[$clean] = (int) $colIdx;
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * @param  array<string, int>  $hdrMap
+     */
+    protected function isCcodOutletSalesHeader(array $hdrMap): bool
+    {
+        return isset($hdrMap['invoice number'], $hdrMap['invoice date'], $hdrMap['outlet code'], $hdrMap['article total amount']);
+    }
+
+    protected function resolveAbcEntityFromPath(string $virtualPath): string
+    {
+        $upper = strtoupper($virtualPath);
+        $mapping = [
+            'BJR' => 'ABC_BJR', 'BANJARNEGARA' => 'ABC_BJR',
+            'CLP' => 'ABC_CLP', 'CILACAP' => 'ABC_CLP',
+            'CRB' => 'ABC_CRB', 'CIREBON' => 'ABC_CRB',
+            'MJG' => 'ABC_MJG', 'MAJENANG' => 'ABC_MJG',
+            'PKL' => 'ABC_PKL', 'PKLF' => 'ABC_PKL', 'PEKALONGAN' => 'ABC_PKL',
+            'PWD' => 'ABC_PWD', 'PURWODADI' => 'ABC_PWD',
+            'PWT' => 'ABC_PWT', 'PURWOKERTO' => 'ABC_PWT',
+            'SKA' => 'ABC_SKA', 'SURAKARTA' => 'ABC_SKA', 'SOLO' => 'ABC_SKA',
+            'SKH' => 'ABC_SKH', 'SUKOHARJO' => 'ABC_SKH',
+            'SMG' => 'ABC_SMG', 'SEMARANG' => 'ABC_SMG',
+            'STG' => 'ABC_STG', 'SALATIGA' => 'ABC_STG',
+            'TGL' => 'ABC_TGL', 'TGLF' => 'ABC_TGL', 'TEGAL' => 'ABC_TGL',
+            'WSB' => 'ABC_WSB', 'WONOSOBO' => 'ABC_WSB',
+            'YOG' => 'ABC_YOG', 'YOGYAKARTA' => 'ABC_YOG', 'JOGJA' => 'ABC_YOG',
+        ];
+
+        $segments = array_reverse(preg_split('/[\/\\\\]+/', $upper) ?: [$upper]);
+        foreach ($segments as $seg) {
+            $normalized = (string) preg_replace('/[^A-Z0-9]+/', ' ', $seg);
+            if (preg_match('/\b(BJR|CLP|CRB|MJG|PKLF?|PWD|PWT|SKA|SKH|SMG|STG|TGLF?|WSB|YOG)\b/', $normalized, $m)) {
+                return $mapping[$m[1]];
+            }
+            foreach ($mapping as $kw => $code) {
+                if (str_contains($seg, $kw)) {
+                    return $code;
+                }
+            }
+        }
+
+        return 'ABC_HO';
+    }
+
+    protected function resolveCcodEntityFromPath(string $virtualPath): string
+    {
+        $upper = strtoupper($virtualPath);
+        $mapping = [
+            'LOSARANG' => 'CCOD_LSR', 'LSG' => 'CCOD_LSR',
+            'CIREBON' => 'CCOD_CRB', 'CRB' => 'CCOD_CRB',
+            'CIBIRU' => 'CCOD_BDG', 'BANDUNG' => 'CCOD_BDG', 'BDG' => 'CCOD_BDG',
+            'PATI' => 'CCOD_PATI', 'JATIRONGGO' => 'CCOD_PATI', 'JATIROGO' => 'CCOD_PATI',
+            'KENDAL' => 'CCOD_SMG', 'KENDA;' => 'CCOD_SMG', 'SEMARANG' => 'CCOD_SMG', 'SMG' => 'CCOD_SMG',
+            'MAGELANG' => 'CCOD_MGL', 'MGL' => 'CCOD_MGL',
+            'PEKALONGAN' => 'CCOD_PKL', 'PKL' => 'CCOD_PKL',
+            'SALATIGA' => 'CCOD_SLT', 'SLT' => 'CCOD_SLT',
+            'SUMEDANG' => 'CCOD_SMD', 'SMD' => 'CCOD_SMD',
+            'TEGAL' => 'CCOD_TGL', 'TGL' => 'CCOD_TGL',
+            'JATIWANGI' => 'CCOD_JTW', 'JTW' => 'CCOD_JTW',
+            'KUNINGAN' => 'CCOD_KNG', 'KNG' => 'CCOD_KNG',
+        ];
+
+        $segments = array_reverse(preg_split('/[\/\\\\]+/', $upper) ?: [$upper]);
+        foreach ($segments as $seg) {
+            foreach ($mapping as $kw => $code) {
+                if (str_contains($seg, $kw)) {
+                    return $code;
+                }
+            }
+        }
+
+        return 'CCOD_HO';
+    }
+
+    protected function extractYearMonthFast(string $raw): ?string
+    {
+        $s = trim($raw);
+        if ($s === '') {
+            return null;
+        }
+        if (is_numeric($s) && (float) $s > 30000 && (float) $s < 70000) {
+            $unix = ((int) floor((float) $s) - 25569) * 86400;
+
+            return gmdate('Y-m', $unix);
+        }
+        if (preg_match('/^(\d{4})-(\d{2})-\d{2}/', $s, $m)) {
+            return $m[1].'-'.$m[2];
+        }
+        if (preg_match('/^(\d{1,2})[-\/]([A-Za-z]{3})[-\/](\d{2,4})/', $s, $m)) {
+            static $monthMap = [
+                'jan' => '01', 'feb' => '02', 'mar' => '03', 'apr' => '04',
+                'may' => '05', 'jun' => '06', 'jul' => '07', 'aug' => '08',
+                'sep' => '09', 'oct' => '10', 'nov' => '11', 'dec' => '12',
+            ];
+            $mo = $monthMap[strtolower($m[2])] ?? null;
+            if ($mo === null) {
+                return null;
+            }
+            $yr = strlen($m[3]) === 2 ? '20'.$m[3] : $m[3];
+
+            return $yr.'-'.$mo;
+        }
+        if (preg_match('/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{2,4})/', $s, $m)) {
+            $yr = strlen($m[3]) === 2 ? '20'.$m[3] : $m[3];
+
+            return $yr.'-'.str_pad($m[2], 2, '0', STR_PAD_LEFT);
+        }
+
+        return $this->parseFlexibleDate($s)?->format('Y-m');
     }
 
     /**
