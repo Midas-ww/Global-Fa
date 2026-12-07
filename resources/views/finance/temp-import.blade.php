@@ -541,9 +541,9 @@ const TEMP_MODE_HINTS = {
         hint: 'Bisa unggah 1 file DBE saja, 1 file BKUBTU saja, atau keduanya sekaligus'
     },
     fmcg: {
-        multi: false,
-        headline: 'Pilih 1 file Data Extract Unilever (.xlsx)',
-        hint: 'Contoh: Data Extract Nov\'26.xlsx atau Data Extract Des\'26.xlsx'
+        multi: true,
+        headline: 'Pilih 1 atau banyak file Data Extract / UID Extract Unilever (.xlsx)',
+        hint: 'Contoh: gabung beberapa file depo UID Extract Secondary Sale sekaligus (Banyumas, RDK, Pekalongan, PML, Purwokerto, Purworejo, Weleri)'
     },
     dkk: {
         multi: true,
@@ -782,7 +782,7 @@ async function executeTempPreviewPipeline(filesToProcess, { onProgress, onStageT
     }
 
     if (typeof onStageText === 'function') {
-        onStageText('Menguji arsip & membaca struktur file Excel di server...');
+        onStageText('Upload 100% — Sedang membaca & merangkum isi Excel di server...');
     }
 
     const res = await fetch("{{ route('finance.temp-import.preview') }}", {
@@ -793,7 +793,13 @@ async function executeTempPreviewPipeline(filesToProcess, { onProgress, onStageT
         },
         body: formData
     });
-    const json = await res.json();
+    const rawBody = await res.text();
+    let json = null;
+    try {
+        json = JSON.parse(rawBody);
+    } catch (_) {
+        throw new Error(`Server mengembalikan respon HTTP ${res.status} (bukan JSON). Coba perkecil jumlah file atau cek log server.`);
+    }
     if (!res.ok || !json.success) {
         throw new Error(json.message || 'Gagal memproses file mentahan.');
     }
@@ -938,14 +944,15 @@ document.getElementById('tempPreviewForm').addEventListener('submit', async func
     try {
         const preview = await executeTempPreviewPipeline(selectedFiles, {
             onStageText: (txt) => {
-                if (!progWrap.classList.contains('hidden')) {
-                    progText.innerText = txt;
-                    progPct.innerText = '100%';
-                    progBar.style.width = '100%';
-                }
+                progWrap.classList.remove('hidden');
+                progText.innerText = txt;
+                progPct.innerText = 'Memproses...';
+                progBar.style.width = '100%';
+                progBar.classList.add('animate-pulse');
             },
             onProgress: ({ percent, chunkIndex, totalChunks, fileName }) => {
                 progWrap.classList.remove('hidden');
+                progBar.classList.remove('animate-pulse');
                 progText.innerText = `Mengunggah ${fileName} (potongan ${chunkIndex}/${totalChunks})...`;
                 progPct.innerText = `${percent}%`;
                 progBar.style.width = `${percent}%`;
@@ -1100,7 +1107,14 @@ async function commitTempPreview() {
         return;
     }
 
-    const fileNames = currentPreviewFilenames.join(', ') || selectedTempFiles.map(f => f.name).join(', ') || 'Import Sementara';
+    const rawNamesList = currentPreviewFilenames.length > 0
+        ? currentPreviewFilenames
+        : selectedTempFiles.map(f => f.name);
+    let fileNames = rawNamesList.join(', ') || 'Import Sementara';
+    if (fileNames.length > 240 && rawNamesList.length > 1) {
+        const suffix = ` (+${rawNamesList.length - 1} file lainnya)`;
+        fileNames = rawNamesList[0].slice(0, 240 - suffix.length) + suffix;
+    }
 
     btn.disabled = true;
     btn.querySelector('span').innerText = 'Menyimpan Data Sementara...';

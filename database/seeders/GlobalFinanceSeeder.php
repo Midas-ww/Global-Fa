@@ -198,6 +198,7 @@ class GlobalFinanceSeeder extends Seeder
             ['code' => 'PWJ', 'name' => 'Depo Purworejo (PWJ)', 'location' => 'Purworejo'],
             ['code' => 'KBM', 'name' => 'Depo Kebumen (KBM)', 'location' => 'Kebumen'],
             ['code' => 'PKL', 'name' => 'Depo Pekalongan (PKL)', 'location' => 'Pekalongan'],
+            ['code' => 'MJP_HO', 'name' => 'Head Office MJP (HO)', 'location' => 'Head Office'],
         ];
 
         foreach ($fmcgEntities as $idx => $ent) {

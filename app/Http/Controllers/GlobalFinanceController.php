@@ -1253,7 +1253,7 @@ class GlobalFinanceController extends Controller
         ]);
 
         @ini_set('memory_limit', '1024M');
-        @set_time_limit(180);
+        @set_time_limit(300);
 
         $userId = (int) ($request->user()?->id ?? 0);
         $storedFiles = [];
@@ -1330,7 +1330,7 @@ class GlobalFinanceController extends Controller
 
         $validated = $request->validate([
             'business_unit_code' => 'required|string|exists:global_business_units,code',
-            'filename_label' => 'required|string|max:250',
+            'filename_label' => 'required|string|max:2000',
             'mode' => 'nullable|string|max:50',
             'records' => 'required|array|min:1',
             'records.*.business_unit_code' => 'nullable|string|exists:global_business_units,code',

@@ -561,6 +561,56 @@ class TempImportTest extends TestCase
         ]);
     }
 
+    public function test_fmcg_supports_multiple_semicolon_delimited_uid_extract_files(): void
+    {
+        $headerLine = 'DistID;DistName;Salesman;SalesmaneNama;INVNumber;Billing Type;INVDate;Outlet;SubChannel;Outlet Name;Business Type;OutletAddress;Sub_division;Category;Market;SKUCode;ProductName;Case;Dozen;Pieces;Weight;TotalQuantity(PCS);PriceCase;GSV;Discount;Tax;Net';
+
+        $depo1Path = $this->createTempXlsx(function (Spreadsheet $ss) use ($headerLine): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('UID Extract Secondary Sale Data');
+            $ws->setCellValue('A1', $headerLine);
+            $ws->setCellValue('A3', '15094890;CV.MEKAR JAYA PERKASA;57;S1;INV-101;Cashmemo Normal;01/12/2026;O1;TT;TOKO A;B2B;ADDR;PC;ORAL;TP;SKU1;PROD1;0;0;1;10;1;100,000.00;1,000,000.00;-50,000.00;104,500.00;1,054,500.00');
+            $ws->setCellValue('A4', '15094890;CV.MEKAR JAYA PERKASA;57;S1;INV-102;Cashmemo Normal (partial Return);02/12/2026;O1;TT;TOKO A;B2B;ADDR;PC;ORAL;TP;SKU1;PROD1;0;0;-1;10;-1;100,000.00;-100,000.00;5,000.00;-10,450.00;-105,450.00');
+        }, 'UID Extract Secondary Sale Data Report 01122026 - 05122026 BANYUMAS.xlsx');
+
+        $depo2Path = $this->createTempXlsx(function (Spreadsheet $ss) use ($headerLine): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('UID Extract Secondary Sale Data');
+            $ws->setCellValue('A1', $headerLine);
+            $ws->setCellValue('A2', '15094890;CV.MEKAR JAYA PERKASA;88;S2;INV-201;B2B Order;03/12/2026;O2;MT;TOKO B;B2B;ADDR;PC;ORAL;TP;SKU2;PROD2;1;0;0;20;12;500,000.00;500,000.00;-25,000.00;52,250.00;527,250.00');
+        }, 'UID Extract Secondary Sale Data Report 01122026 - 05122026 PML.xlsx');
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'fmcg',
+            'period' => '2026-12',
+            'filter_period' => '1',
+            'files' => [
+                new UploadedFile($depo1Path, 'UID Extract BANYUMAS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($depo2Path, 'UID Extract PML.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+
+        $res->assertOk()
+            ->assertJsonPath('preview.business_unit_code', 'fmcg')
+            ->assertJsonPath('preview.period', '2026-12-01');
+
+        // GSV Sales: 1.000.000 + 500.000 = 1.500.000
+        // GSV Return: -100.000
+        // Net Discount: -50.000 - 25.000 + 5.000 = -70.000
+        // Total Net Revenue: 1.330.000 (Tax excluded)
+        $this->assertEquals(1330000.0, $res->json('preview.summary.revenue'));
+        $this->assertCount(2, $res->json('preview.files_summary'));
+
+        // Pastikan commit menerima label gabungan >250 karakter dari 7 file depo Unilever sekaligus
+        $longLabel = str_repeat('UID Extract Secondary Sale Data Report 01112026 - 30112026 DEPO.xlsx, ', 7);
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'fmcg',
+            'filename_label' => $longLabel,
+            'mode' => 'fmcg',
+            'records' => $res->json('preview.records'),
+        ])->assertOk();
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

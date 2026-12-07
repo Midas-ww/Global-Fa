@@ -3392,6 +3392,26 @@ class ExcelIngestionService
                 GlobalFinancialRecord::insert($batchPnl);
                 $totalInserted += count($batchPnl);
             }
+
+            $buFmcg = GlobalBusinessUnit::query()->where('code', 'fmcg')->first();
+            if ($buFmcg) {
+                $sortOrder = ((int) $buFmcg->entities()->max('sort_order')) + 1;
+                foreach (array_unique(array_values($mjpDepoCols)) as $entCode) {
+                    $created = GlobalEntity::firstOrCreate(
+                        ['code' => $entCode],
+                        [
+                            'business_unit_id' => $buFmcg->id,
+                            'name' => $entCode === 'MJP_HO' ? 'Head Office MJP (HO)' : $entCode,
+                            'location' => $entCode === 'MJP_HO' ? 'Head Office' : $entCode,
+                            'sort_order' => $sortOrder++,
+                            'is_active' => true,
+                        ]
+                    );
+                    if ($created->wasRecentlyCreated === false && ! $created->is_active) {
+                        $created->update(['is_active' => true]);
+                    }
+                }
+            }
         }
 
         // 2. Balance Sheet MJP
