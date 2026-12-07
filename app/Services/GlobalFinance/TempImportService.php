@@ -1042,6 +1042,11 @@ class TempImportService
         }
 
         if (empty($aggregated)) {
+            $fallback = $this->fallbackUniversalPreviewIfMatched($files, 'abc', 'abc');
+            if ($fallback !== null) {
+                return $fallback;
+            }
+
             throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
         }
 
@@ -1181,6 +1186,11 @@ class TempImportService
         }
 
         if (empty($aggregated)) {
+            $fallback = $this->fallbackUniversalPreviewIfMatched($files, 'ccod', 'ccod');
+            if ($fallback !== null) {
+                return $fallback;
+            }
+
             throw new \InvalidArgumentException("Tidak ditemukan faktur penjualan outlet CCOD pada periode {$targetYm}.");
         }
 
@@ -1198,6 +1208,45 @@ class TempImportService
             ],
             'records' => array_values($aggregated),
         ];
+    }
+
+    /**
+     * Jika berkas yang diunggah pada kartu unit adalah Template Universal (.xlsx), alihkan otomatis ke parser Universal.
+     *
+     * @param  array<int, array{path: string, name: string}>  $files
+     * @return array<string, mixed>|null
+     */
+    protected function fallbackUniversalPreviewIfMatched(array $files, string $mode, string $businessUnitCode): ?array
+    {
+        foreach ($files as $file) {
+            $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
+            if (! in_array($ext, ['xlsx', 'xls', 'xlsm'], true)) {
+                continue;
+            }
+
+            $matched = false;
+            if (in_array($ext, ['xlsx', 'xlsm'], true) && $this->isZipXlsx($file['path'])) {
+                $this->streamXlsxSheet($file['path'], function (array $row, int $rowNum) use (&$matched): bool {
+                    $rowText = strtoupper(implode(' ', array_filter(array_map('strval', $row))));
+                    if (str_contains($rowText, 'KODE') && (str_contains($rowText, 'PERIODE') || str_contains($rowText, 'NOMINAL') || str_contains($rowText, 'AKUN'))) {
+                        $matched = true;
+
+                        return false;
+                    }
+
+                    return $rowNum < 6;
+                });
+            }
+
+            if ($matched) {
+                $res = $this->previewUniversalTemplate($file, $businessUnitCode);
+                $res['mode'] = $mode;
+
+                return $res;
+            }
+        }
+
+        return null;
     }
 
     /**

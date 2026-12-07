@@ -790,6 +790,30 @@ class TempImportTest extends TestCase
         ]);
     }
 
+    public function test_abc_and_ccod_cards_accept_universal_template_xlsx_directly(): void
+    {
+        $abcXlsx = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Laporan Keuangan');
+            $ws->fromArray(['Kode Cabang', 'Periode', 'Tipe Laporan', 'Kategori', 'Kode Akun', 'Nama Akun', 'Nominal', 'Catatan'], null, 'A1');
+            $ws->fromArray(['ABC_SMG', '2026-11-01', 'pnl', 'revenue', '4000-01-01', 'Penjualan ABC (DPP Sementara)', 2500000, 'Test Universal'], null, 'A2');
+        }, 'ABC Nov 26 Sementara.xlsx');
+
+        $resAbc = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'abc',
+            'period' => '2026-11',
+            'files' => [
+                new UploadedFile($abcXlsx, 'ABC Nov 26 Sementara.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+        @unlink($abcXlsx);
+
+        $resAbc->assertOk()
+            ->assertJsonPath('preview.mode', 'abc')
+            ->assertJsonPath('preview.business_unit_code', 'abc');
+        $this->assertEquals(2500000.0, $resAbc->json('preview.summary.revenue'));
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

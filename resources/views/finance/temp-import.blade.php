@@ -313,9 +313,9 @@
         <div id="tempPreviewError" class="hidden rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs font-semibold text-rose-800"></div>
     </div>
 
-    <!-- MODAL TES & BACA FILE SAAT MASUK RING BASKET -->
-    <div id="hoopVerifyModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4">
-        <div class="w-full max-w-lg rounded-2xl border border-[#e9e5d6] bg-white shadow-2xl overflow-hidden">
+    <!-- MODAL TES & BACA FILE SAAT MASUK RING BASKET (tanpa overlay gelap agar tidak memusingkan) -->
+    <div id="hoopVerifyModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-transparent pointer-events-none p-4">
+        <div class="pointer-events-auto w-full max-w-lg rounded-2xl border-2 border-[#ca8a04]/45 bg-white shadow-[0_24px_64px_rgba(15,23,42,0.22)] overflow-hidden">
             <div class="flex items-center justify-between gap-3 border-b border-[#e9e5d6] bg-[#faf8f0] px-5 py-4">
                 <div class="flex items-center gap-2.5">
                     <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-100 text-lg">🏀</div>
@@ -562,13 +562,13 @@ const TEMP_MODE_HINTS = {
     },
     abc: {
         multi: true,
-        headline: 'Pilih .zip MJSM Data Master All Depo atau CSV Sales & Return ABC',
-        hint: 'Otomatis menyaring periode terpilih, menggabungkan GT/MT/F per depo resmi ABC, & mengecualikan nota batal'
+        headline: 'Pilih .zip MJSM Data Master All Depo, CSV mentah, atau ABC Nov 26 Sementara (.xlsx)',
+        hint: 'Mendukung arsip .zip Data Master sekaligus file Template Universal ABC (.xlsx)'
     },
     ccod: {
         multi: true,
-        headline: 'Pilih .zip MJSM Data Master All Depo / .zip cabang / .csv / .xlsx CCOD',
-        hint: 'Otomatis mendeteksi skema Sales Outlet, membagi DPP ÷ 1,11, menyaring periode terpilih, & anti-duplikat (mis. Cibiru/Tegal)'
+        headline: 'Pilih .zip MJSM Data Master All Depo, .zip/.csv/.xlsx CCOD, atau CCOD Nov 26 Sementara (.xlsx)',
+        hint: 'Mendukung arsip .zip Data Master (anti-duplikat) sekaligus file Template Universal CCOD (.xlsx)'
     },
     universal: {
         multi: false,
