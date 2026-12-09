@@ -845,6 +845,307 @@ class TempImportTest extends TestCase
             ->assertSee('November 2026');
     }
 
+    public function test_dkk_multi_file_parses_daily_gudang_audit_and_bank_without_double_counting(): void
+    {
+        // Neraca Okt 2026 di DB sebagai Stok Awal Nov (1014 + 1015 = 10.000.000)
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'dkk',
+            'entity_code' => 'DKK',
+            'period' => '2026-10-01',
+            'report_type' => 'balance_sheet',
+            'category' => 'asset',
+            'account_code' => '1014',
+            'account_name' => 'Stok Gudang',
+            'amount' => 4000000,
+            'status' => 'final',
+            'source_type' => 'excel_upload',
+        ]);
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'dkk',
+            'entity_code' => 'DKK',
+            'period' => '2026-10-01',
+            'report_type' => 'balance_sheet',
+            'category' => 'asset',
+            'account_code' => '1015',
+            'account_name' => 'Stok Bar & Dapur & Gelato',
+            'amount' => 6000000,
+            'status' => 'final',
+            'source_type' => 'excel_upload',
+        ]);
+
+        // 1. Kas Kasir (omset 5.000.000)
+        $kasirPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('kas kasir');
+            $ws->fromArray([46327, 'pemasukan', 5000000, 0], null, 'A2');
+        }, 'Kas Kasir DKK.xlsx');
+
+        // 2. RINCIAN BULANAN BELANJA DAILY (BAR 1jt COGS, LAIN-LAIN 200rb OPEX)
+        $rincianPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $bar = $ss->getActiveSheet();
+            $bar->setTitle('BAR');
+            $bar->fromArray(['', 'TGL', 'ITEM', 'QTY', 'TOTAL'], null, 'A4');
+            $bar->fromArray(['', 46327, 'APEL', 1, 1000000], null, 'A5');
+
+            $dapur = $ss->createSheet();
+            $dapur->setTitle('DAPUR');
+            $dapur->fromArray(['', 46327, 'TOMAT', 1, 500000], null, 'A5');
+
+            $lain = $ss->createSheet();
+            $lain->setTitle('LAIN-LAIN');
+            $lain->fromArray(['', 46327, 'PARKIR', 1, 200000], null, 'A5');
+
+            $oh = $ss->createSheet();
+            $oh->setTitle('OVERHEAD');
+            $oh->fromArray(['', 46327, 'BIZNET', 1, 100000], null, 'A5');
+        }, 'RINCIAN BULANAN BELANJA DAILY NOVEMBER.xlsx');
+
+        // 3. Daily mentah (harus otomatis di-skip karena RINCIAN DAILY sudah ada)
+        $dailyRawPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $s00 = $ss->getActiveSheet();
+            $s00->setTitle('00');
+            $s00->fromArray(['', 'DKK-01', 'APEL', 'BAR'], null, 'A3');
+            $sD = $ss->createSheet();
+            $sD->setTitle('DAILY');
+            $sD->fromArray(['', 46327, 'DKK-01', 'APEL', 'BAR', 1000000, 1, 'kg', 1000000], null, 'A5');
+        }, 'Daily November.xlsx');
+
+        // 4. RINCIAN GUDANG BESAR (BAHAN BAKU 2jt COGS, GELATO 500rb COGS, OTHER 300rb OPEX)
+        $gdgPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $b = $ss->getActiveSheet();
+            $b->setTitle('BAHAN BAKU');
+            $b->fromArray(['', '', 46328, 'DAGING', 1, 2000000, 2000000], null, 'A6');
+
+            $g = $ss->createSheet();
+            $g->setTitle('GELATO');
+            $g->fromArray(['', 46328, 'CHOCO', 1, 500000, 500000], null, 'A5');
+
+            $o = $ss->createSheet();
+            $o->setTitle('OTHER');
+            $o->fromArray(['', 46328, 'MAMA LEMON', 1, 300000, 300000], null, 'A6');
+        }, 'RINCIAN BULANAN GUDANG BESAR NOVEMBER.xlsx');
+
+        // 5. Audit Stok (total akhir = 11.500.000 -> selisih Stok Awal 10jt - Akhir 11.5jt = -1.500.000 COGS)
+        $auditPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $sg = $ss->getActiveSheet();
+            $sg->setTitle('Stok Gudang DKK');
+            $sg->fromArray([1, 'ITEM A', 1, 1, 'pcs', 500000, 10, 10], null, 'A7'); // 5.000.000
+
+            $sk = $ss->createSheet();
+            $sk->setTitle('Stok Kitchen ');
+            $sk->fromArray(['', 'BAWANG', 'KG', 1000, 100000, 1000, 4500000], null, 'A7'); // 4.500.000
+
+            $sb = $ss->createSheet();
+            $sb->setTitle('Stok Bar');
+            $sb->setCellValue('D5', 'SIRUP');
+            $sb->setCellValue('I5', 1500000);
+
+            $sl = $ss->createSheet();
+            $sl->setTitle('Stok Gelato');
+            $sl->setCellValue('B5', 'VANILA');
+            $sl->setCellValue('F5', 500000);
+        }, 'Laporan Hasil Audit DKK Cafe 1 Desember 2026.xlsx');
+
+        // 6. Mutasi Bank (pelunasan Gaji Oktober 40jt harus di-skip; settlement blank-category 9jt di EDC BTN di-skip; gaji staf 1jt + lpg 600rb + listrik 400rb + bunga 50rb masuk)
+        $bankPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $bca = $ss->getActiveSheet();
+            $bca->setTitle('Ivan D. BCA (581)');
+            $bca->fromArray(['Tgl.', 'Keterangan', '', 'Debit', 'Kredit'], null, 'A4');
+            $bca->fromArray([46347, 'Biaya gaji dkk oktober', 'biaya gaji dkk oktober', 0, 40000000], null, 'A5');
+            $bca->fromArray([46347, 'Biaya gaji staf', 'biaya gaji staf', 0, 1000000], null, 'A6');
+            $bca->fromArray([46350, 'Biaya listrik oktober', 'biaya', 0, 400000], null, 'A7');
+            $bca->fromArray([46355, 'Biaya LPG okt', 'biaya lpg', 0, 600000], null, 'A8');
+            $bca->fromArray([46356, 'Bunga bank', 'bank', 50000, 0], null, 'A9');
+
+            $btn = $ss->createSheet();
+            $btn->setTitle('EDC BTN');
+            $btn->fromArray(['Tanggal', 'Keterangan', '', 'Debit', 'Kredit'], null, 'A4');
+            $btn->fromArray([46350, '', '', 0, 9000000], null, 'A5'); // blank cat sweep -> harus diabaikan
+        }, 'Mutasi Bank DKK.xlsx');
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'dkk',
+            'period' => '2026-11',
+            'files' => [
+                new UploadedFile($kasirPath, 'Kas Kasir DKK.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($rincianPath, 'RINCIAN BULANAN BELANJA DAILY NOVEMBER.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($dailyRawPath, 'Daily November.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($gdgPath, 'RINCIAN BULANAN GUDANG BESAR NOVEMBER.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($auditPath, 'Laporan Hasil Audit DKK Cafe 1 Desember 2026.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($bankPath, 'Mutasi Bank DKK.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+
+        $res->assertOk()->assertJsonPath('success', true);
+        // Revenue: 5,000,000
+        // COGS: 1,500,000 (Daily Bar+Dapur) + 2,500,000 (Gudang Besar) + 600,000 (LPG Bank) - 1,500,000 (Stock Adj) = 3,100,000
+        // OPEX: 300,000 (Daily Lain+OH) + 300,000 (Packing Other) + 1,000,000 (Gaji Staf) + 400,000 (Listrik) = 2,000,000
+        // Other Income: 50,000
+        $this->assertEquals(5000000.0, $res->json('preview.summary.revenue'));
+        $this->assertEquals(3100000.0, $res->json('preview.summary.cogs'));
+        $this->assertEquals(2000000.0, $res->json('preview.summary.opex'));
+        $this->assertEquals(50000.0, $res->json('preview.summary.other_income'));
+        $this->assertStringContainsString('Daily November.xlsx otomatis dilewati', implode(' ', $res->json('preview.info')));
+        $this->assertStringContainsString('40.000.000', implode(' ', $res->json('preview.info')));
+    }
+
+    public function test_fmcg_supports_laporan_biaya_mjp_xlsx_alongside_uid_extract(): void
+    {
+        $costPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('NOV 2026');
+            $ws->setCellValue('A1', 'Laporan Biaya');
+            $ws->setCellValue('A2', 'CV MJP Group (Unilever)');
+            $ws->setCellValue('A3', 46327); // 2026-11-01
+
+            $ws->fromArray([
+                ['1. Pemalang GT & MT', null],
+                ['Biaya Dari Kas Kecil', 35000000],
+                ['Biaya Dari Bank ', 180000000],
+                ['Gaji Staff ', 30000000],
+                ['TOTAL', 245000000],
+                [null, null],
+                ['2. Randudongkal GT', null],
+                ['Biaya Dari Kas Kecil', 20000000],
+                ['Biaya Dari Bank ', 100000000],
+                ['Gaji Staff ', 25000000],
+                ['TOTAL', 145000000],
+                [null, null],
+                ['3. Banyumas GT', null],
+                ['Biaya Dari Kas Kecil', 10000000],
+                ['TOTAL', 10000000],
+                [null, null],
+                ['4. Purwokerto Lmt', null],
+                ['Biaya Dari Bank', 150000000],
+                ['TOTAL', 150000000],
+                [null, null],
+                ['5. Weleri', null],
+                ['Gaji Staff', 24000000],
+                ['TOTAL', 24000000],
+                [null, null],
+                ['6. Purworejo', null],
+                ['Biaya Dari Kas Kecil', 38000000],
+                ['TOTAL', 38000000],
+                [null, null],
+                ['7. Pekalongan', null],
+                ['Biaya Dari Bank', 140000000],
+                ['TOTAL', 140000000],
+                [null, null],
+                ['REKAP LAPORAN BIAYA CV MJP GROUP NOV 2026', null],
+                ['NAMA DEPO', 'JUMLAH'],
+                ['PEMALANG GT MT', 245000000],
+                ['RANDUDONGKAL GT', 145000000],
+                ['TOTAL', 752000000],
+                [null, null],
+                ['Kebumen Walls', null],
+                ['Biaya Dari Kas Kecil', 58000000],
+                ['Biaya Dari Bank ', 257000000],
+                ['Gaji Staff ', 21000000],
+                ['TOTAL', 336000000],
+            ], null, 'A5');
+        }, 'LAPORAN BIAYA NOV MJP.xlsx');
+
+        $uidPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['DISTID;INVNUMBER;BILLING TYPE;INVDATE;GSV;DISCOUNT;TAX'], null, 'A1');
+            $ws->fromArray(['D1;INV01;SALES INVOICE;2026-11-10;500000000;10000000;53900000'], null, 'A2');
+        }, 'UID Extract NOV BANYUMAS.xlsx');
+
+        // 1. Gabungan UID Extract + LAPORAN BIAYA -> Revenue 490jt (MJP), OPEX 1.088jt across 8 depos (tanpa double-count Rekap)
+        $combined = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'fmcg',
+            'period' => '2026-11',
+            'filter_period' => true,
+            'files' => [
+                new UploadedFile($uidPath, 'UID Extract NOV BANYUMAS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($costPath, 'LAPORAN BIAYA NOV MJP.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+
+        $combined->assertOk()->assertJsonPath('success', true);
+        $this->assertEquals(490000000.0, $combined->json('preview.summary.revenue'));
+        $this->assertEquals(1088000000.0, $combined->json('preview.summary.opex'));
+
+        $entities = collect($combined->json('preview.records'))->pluck('entity_code')->unique()->sort()->values()->all();
+        $this->assertEquals(['BMG', 'KBM', 'MJP', 'PKL', 'PML_GT', 'PWJ', 'PWT', 'RDK', 'WLR'], $entities);
+
+        // 2. Upload UID Extract lebih dulu lalu upload LAPORAN BIAYA terpisah tidak menimpa omset MJP
+        $uidOnly = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'fmcg',
+            'period' => '2026-11',
+            'filter_period' => true,
+            'files' => [
+                new UploadedFile($uidPath, 'UID Extract NOV BANYUMAS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ])->assertOk();
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'fmcg',
+            'filename_label' => 'UID Extract NOV.xlsx',
+            'mode' => 'fmcg',
+            'records' => $uidOnly->json('preview.records'),
+        ])->assertOk();
+
+        $costOnly = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'fmcg',
+            'period' => '2026-11',
+            'filter_period' => true,
+            'files' => [
+                new UploadedFile($costPath, 'LAPORAN BIAYA NOV MJP.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ])->assertOk();
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'fmcg',
+            'filename_label' => 'LAPORAN BIAYA NOV MJP.xlsx',
+            'mode' => 'fmcg',
+            'records' => $costOnly->json('preview.records'),
+        ])->assertOk();
+
+        $this->assertEquals(490000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'MJP')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(336000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'KBM')->where('category', 'opex')->sum('amount'));
+        $this->assertEquals(1088000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('category', 'opex')->sum('amount'));
+    }
+
+    public function test_aqua_supports_underscore_dbe_headers_multisheet_bku_and_excludes_tax_payables(): void
+    {
+        $dbePath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['Id_Do', 'Tanggal_DO', 'szSTATUS', 'DPP', 'Pajak', 'Tipe_ItemOrder'], null, 'A1');
+            $ws->fromArray(['047-1', '01/12/2026', 'Applied', 1200000, 132000, 'JUAL'], null, 'A2');
+            $ws->fromArray(['047-2', '02/12/2026', 'Applied', 200000, 22000, 'RETUR'], null, 'A3');
+            $ws->fromArray(['047-3', '02/12/2026', 'Draft', 999999, 100000, 'JUAL'], null, 'A4');
+        }, 'DBE 1-5 DES 2026 MJS.xlsx');
+
+        $bkuPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $pivot = $ss->getActiveSheet();
+            $pivot->setTitle('PIVOT');
+            $pivot->setCellValue('A3', 'Sum of decAmount');
+
+            $dataSheet = $ss->createSheet();
+            $dataSheet->setTitle('Sheet');
+            $dataSheet->fromArray(['szDocStatus', 'dtmDoc', 'BKU', 'szAccountId', 'decAmount', 'NAMA_TRANSAKSI'], null, 'A1');
+            $dataSheet->fromArray(['Applied', 46357, 'OUT', '811003', 500000, 'BBM'], null, 'A2');
+            $dataSheet->fromArray(['Applied', 46357, 'OUT', '310801', 1233109419, 'PPN TERUTANG'], null, 'A3');
+            $dataSheet->fromArray(['Applied', 46357, 'OUT', '310805', 203223800, 'PPH PSL 25 TERUTANG'], null, 'A4');
+        }, '11. BKU - BTU MJS NOV 2026.xlsx');
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'aqua',
+            'period' => '2026-12',
+            'filter_period' => true,
+            'files' => [
+                new UploadedFile($dbePath, 'DBE 1-5 DES 2026 MJS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($bkuPath, '11. BKU - BTU MJS NOV 2026.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+
+        $res->assertOk()->assertJsonPath('success', true);
+        $this->assertEquals(1000000.0, $res->json('preview.summary.revenue'));
+        $this->assertEquals(500000.0, $res->json('preview.summary.opex'));
+        $this->assertStringContainsString('3108xx', implode(' ', $res->json('preview.warnings')));
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

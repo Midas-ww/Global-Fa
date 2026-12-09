@@ -49,16 +49,16 @@ class TempImportService
             'fmcg' => [
                 'code' => 'fmcg',
                 'business_unit_code' => 'fmcg',
-                'title' => 'Unilever / MJP (Data Extract / UID)',
-                'subtitle' => '1 atau banyak file Data Extract / UID Extract Secondary Sale per depo (.xlsx)',
+                'title' => 'Unilever / MJP (UID Extract & Laporan Biaya)',
+                'subtitle' => '1 atau banyak file UID Extract Secondary Sale dan/atau LAPORAN BIAYA MJP (.xlsx)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
             'dkk' => [
                 'code' => 'dkk',
                 'business_unit_code' => 'dkk',
-                'title' => 'Café DKK (Kas Kasir & Kas Besar)',
-                'subtitle' => 'Kas Kasir DKK.xlsx (Omset harian) & opsional Kas Besar DKK.xlsx (Biaya)',
+                'title' => 'Café DKK (Multi-File Lengkap)',
+                'subtitle' => 'Kas Kasir, Kas Besar, Belanja Daily, Gudang Besar, Mutasi Bank, & Audit Stok',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -585,16 +585,18 @@ class TempImportService
         foreach ($files as $file) {
             $path = $file['path'];
             $name = $file['name'];
-            $headers = $this->readFirstRowHeaders($path);
+            $resolvedSheet = $this->resolveAquaSheetAndHeaders($path);
+            $targetSheetName = $resolvedSheet['sheetName'];
+            $headers = $resolvedSheet['headers'];
             $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
             $headerJoined = implode('|', $upperHeaders);
 
-            if (str_contains($headerJoined, 'ID DO') && str_contains($headerJoined, 'DPP')) {
+            if ((str_contains($headerJoined, 'ID DO') || str_contains($headerJoined, 'ID_DO')) && str_contains($headerJoined, 'DPP')) {
                 $hasDbe = true;
                 $colIdx = array_flip($upperHeaders);
-                $cDate = $colIdx['TANGGAL DO'] ?? $colIdx['TANGGAL'] ?? null;
+                $cDate = $colIdx['TANGGAL DO'] ?? $colIdx['TANGGAL_DO'] ?? $colIdx['TANGGAL'] ?? null;
                 $cTipe = $colIdx['TIPE_ITEMORDER'] ?? null;
-                $cStatus = $colIdx['STATUS'] ?? null;
+                $cStatus = $colIdx['STATUS'] ?? $colIdx['SZSTATUS'] ?? null;
                 $cDpp = $colIdx['DPP'] ?? null;
                 $cTax = $colIdx['PAJAK'] ?? null;
 
@@ -655,9 +657,10 @@ class TempImportService
                         $this->addAggregated($aggregated, 'aqua', 'MJS', $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan AQUA (DPP Sementara)', $dpp, "DBE: {$name}");
                     }
                     $stats['total_tax'] += $tax;
-                });
+                }, $targetSheetName);
 
-                $filesSummary[] = "{$name}: DBE Penjualan ({$stats['jual']} baris JUAL, {$stats['retur']} RETUR, {$stats['prodsupp']} PRODSUPP bonus diabaikan)";
+                $sheetTag = $targetSheetName !== null ? " [sheet: {$targetSheetName}]" : '';
+                $filesSummary[] = "{$name}{$sheetTag}: DBE Penjualan ({$stats['jual']} baris JUAL, {$stats['retur']} RETUR, {$stats['prodsupp']} PRODSUPP bonus diabaikan)";
                 $info[] = 'Nilai diambil dari kolom DPP (sebelum PPN); total Pajak/PPN keluaran pada DBE sebesar Rp '.number_format($stats['total_tax'], 0, ',', '.').' tidak dimasukkan ke omset P&L.';
             } elseif (str_contains($headerJoined, 'SZDOCSTATUS') || str_contains($headerJoined, 'NAMA_TRANSAKSI')) {
                 $hasBkuCol = in_array('BKU', $upperHeaders, true);
@@ -678,7 +681,7 @@ class TempImportService
                 $cAmount = $colIdx['DECAMOUNT'] ?? null;
                 $cNama = $colIdx['NAMA_TRANSAKSI'] ?? null;
 
-                $stats = ['applied' => 0, 'draft_skipped' => 0, 'asset_skipped' => 0, 'asset_amount' => 0.0];
+                $stats = ['applied' => 0, 'draft_skipped' => 0, 'asset_skipped' => 0, 'asset_amount' => 0.0, 'tax_skipped' => 0, 'tax_amount' => 0.0];
 
                 $this->iterateFileRows($path, function (array $row) use (
                     &$aggregated,
@@ -719,15 +722,24 @@ class TempImportService
 
                     $accId = trim((string) ($row[$cAccId] ?? ''));
                     $accName = trim((string) ($row[$cNama] ?? 'Biaya Operasional BKU'));
+                    $upperAccName = strtoupper($accName);
                     $amount = $this->cleanNumeric($row[$cAmount] ?? 0);
                     if (abs($amount) < 0.01) {
                         return;
                     }
 
                     // Sisihkan pembelian inventaris kantor (aset tetap, bukan biaya OPEX)
-                    if ($accId === '822006' || str_contains(strtoupper($accName), 'PEMBELIAN INVENTARIS')) {
+                    if ($accId === '822006' || str_contains($upperAccName, 'PEMBELIAN INVENTARIS')) {
                         $stats['asset_skipped']++;
                         $stats['asset_amount'] += $amount;
+
+                        return;
+                    }
+
+                    // Sisihkan setoran pajak terutang (3108xx PPN/PPh terutang adalah akun neraca, bukan biaya OPEX)
+                    if (str_starts_with($accId, '3108') || str_contains($upperAccName, 'PPN TERUTANG') || str_contains($upperAccName, 'PPH PSL')) {
+                        $stats['tax_skipped']++;
+                        $stats['tax_amount'] += $amount;
 
                         return;
                     }
@@ -736,11 +748,15 @@ class TempImportService
                     $periodsFound[$rowPeriod] = true;
                     $displayName = $accId !== '' ? "{$accId} - {$accName}" : $accName;
                     $this->addAggregated($aggregated, 'aqua', 'MJS', $rowPeriod, 'pnl', 'opex', $accId ?: null, $displayName, $amount, "BKUBTU: {$name}");
-                });
+                }, $targetSheetName);
 
-                $filesSummary[] = "{$name}: BKUBTU Biaya ({$stats['applied']} baris Applied, {$stats['draft_skipped']} Draft dilewati)";
+                $sheetTag = $targetSheetName !== null ? " [sheet: {$targetSheetName}]" : '';
+                $filesSummary[] = "{$name}{$sheetTag}: BKUBTU Biaya ({$stats['applied']} baris Applied, {$stats['draft_skipped']} Draft dilewati)";
                 if ($stats['asset_skipped'] > 0) {
                     $warnings[] = "{$stats['asset_skipped']} baris akun 822006 Pembelian Inventaris (Rp ".number_format($stats['asset_amount'], 0, ',', '.').') dikecualikan dari OPEX karena bersifat aset.';
+                }
+                if ($stats['tax_skipped'] > 0) {
+                    $warnings[] = "{$stats['tax_skipped']} baris setoran pajak 3108xx PPN/PPh Terutang (Rp ".number_format($stats['tax_amount'], 0, ',', '.').') dikecualikan dari OPEX karena akun neraca.';
                 }
             } else {
                 $warnings[] = "File '{$name}' tidak dikenali sebagai DBE maupun BKUBTU MJS dan dilewati.";
@@ -780,6 +796,9 @@ class TempImportService
         $filesSummary = [];
         $totalTaxAll = 0.0;
         $datePeriodCache = [];
+        $hasExtractFiles = false;
+        $hasCostFiles = false;
+        $costWarnings = [];
 
         foreach ($files as $file) {
             $path = $file['path'];
@@ -895,6 +914,28 @@ class TempImportService
 
             if (! $usedFastInline) {
                 $headers = $this->readFirstRowHeaders($path);
+                $firstHeader = strtoupper(trim((string) ($headers[0] ?? '')));
+
+                if (str_contains($firstHeader, 'LAPORAN BIAYA')) {
+                    $costResult = $this->parseFmcgCostReportFile(
+                        $path,
+                        $name,
+                        $targetPeriod,
+                        $filterTargetPeriod,
+                        $aggregated,
+                        $periodsFound,
+                        $filesSummary
+                    );
+                    if ($costResult['parsed']) {
+                        $hasCostFiles = true;
+                    }
+                    if ($costResult['warning'] !== null) {
+                        $costWarnings[] = $costResult['warning'];
+                    }
+
+                    continue;
+                }
+
                 $isSemicolon = count($headers) === 1 && str_contains($headers[0], ';');
                 if ($isSemicolon) {
                     $headers = array_map('trim', explode(';', $headers[0]));
@@ -913,6 +954,8 @@ class TempImportService
                 });
             }
 
+            $hasExtractFiles = true;
+
             foreach ($periodTotals as $rowPeriod => $totals) {
                 if (abs($totals['sales']) >= 0.01) {
                     $this->addAggregated($aggregated, 'fmcg', 'MJP', $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan Unilever (GSV Sementara)', $totals['sales'], "Data Extract: {$name}");
@@ -929,20 +972,263 @@ class TempImportService
             $filesSummary[] = "{$name}: {$stats['sales_rows']} baris penjualan normal, {$stats['return_rows']} baris retur (Entitas MJP).";
         }
 
+        if (empty($aggregated) && ! empty($costWarnings)) {
+            throw new \InvalidArgumentException(implode(' ', $costWarnings));
+        }
+
+        $info = [];
+        if ($hasExtractFiles) {
+            $info[] = 'Omset dihitung dari GSV & Discount (sebelum Tax). Total PPN pada gabungan file ini sebesar Rp '.number_format($totalTaxAll, 0, ',', '.').' tidak masuk ke P&L.';
+        }
+        if ($hasCostFiles) {
+            $info[] = 'Laporan Biaya MJP dibaca per depo (PML_GT, RDK, BMG, PWT, WLR, PWJ, PKL, KBM). Blok Rekap dilewati agar tidak ganda dan omset UID Extract MJP tetap aman.';
+        }
+
+        $warnings = $costWarnings;
+        if ($hasExtractFiles && ! $hasCostFiles) {
+            $warnings[] = 'Data Extract / UID Extract hanya berisi Omset (Pendapatan Usaha). HPP/Pembelian (5000-001) dan Biaya Operasional (6000-...) belum tersedia pada file ini.';
+        } elseif ($hasExtractFiles && $hasCostFiles) {
+            $warnings[] = 'HPP/Pembelian (5000-001) belum tersedia pada gabungan Data Extract & Laporan Biaya.';
+        } elseif ($hasCostFiles) {
+            $warnings[] = 'File yang diunggah hanya berisi Biaya Operasional per depo (tanpa mengubah atau menghapus Omset UID Extract MJP yang sudah tersimpan).';
+        }
+
         return [
             'mode' => 'fmcg',
             'business_unit_code' => 'fmcg',
             'period' => ! empty($periodsFound) ? array_key_first($periodsFound) : $targetPeriod,
             'date_range' => null,
             'files_summary' => $filesSummary,
-            'info' => [
-                'Omset dihitung dari GSV & Discount (sebelum Tax). Total PPN pada gabungan file ini sebesar Rp '.number_format($totalTaxAll, 0, ',', '.').' tidak masuk ke P&L.',
-            ],
-            'warnings' => [
-                'Data Extract / UID Extract hanya berisi Omset (Pendapatan Usaha). HPP/Pembelian (5000-001) dan Biaya Operasional (6000-...) belum tersedia pada file ini.',
-            ],
+            'info' => $info,
+            'warnings' => $warnings,
             'records' => array_values($aggregated),
         ];
+    }
+
+    /**
+     * Parsing laporan biaya bulanan Unilever per depo (LAPORAN BIAYA ... MJP.xlsx).
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, bool>  $periodsFound
+     * @param  array<int, string>  $filesSummary
+     * @return array{parsed: bool, warning: ?string}
+     */
+    protected function parseFmcgCostReportFile(
+        string $path,
+        string $name,
+        string $targetPeriod,
+        bool $filterTargetPeriod,
+        array &$aggregated,
+        array &$periodsFound,
+        array &$filesSummary
+    ): array {
+        $spreadsheet = IOFactory::load($path);
+        $totalAmount = 0.0;
+        $skippedByPeriod = [];
+
+        foreach ($spreadsheet->getAllSheets() as $ws) {
+            $sheetPeriod = $this->resolveFmcgCostSheetPeriod($ws, $targetPeriod);
+
+            if ($filterTargetPeriod && $sheetPeriod !== $targetPeriod) {
+                $skippedByPeriod[] = "{$ws->getTitle()} ({$sheetPeriod})";
+
+                continue;
+            }
+
+            $rows = $ws->toArray(null, true, false, false);
+            $currentEntity = null;
+            $inRekapBlock = false;
+            $sheetDepos = [];
+            $sheetTotal = 0.0;
+
+            foreach ($rows as $row) {
+                $colA = trim((string) ($row[0] ?? ''));
+                $colB = $row[1] ?? null;
+                $hasColBValue = $colB !== null && trim((string) $colB) !== '';
+
+                if ($colA === '' && ! $hasColBValue) {
+                    continue;
+                }
+
+                $upperA = strtoupper($colA);
+
+                // Blok REKAP LAPORAN BIAYA mengulang subtotal 7 depo sebelum blok Kebumen Walls.
+                if (str_contains($upperA, 'REKAP LAPORAN BIAYA')) {
+                    $inRekapBlock = true;
+                    $currentEntity = null;
+
+                    continue;
+                }
+
+                if ($upperA === 'NAMA DEPO' || $upperA === 'TOTAL' || str_starts_with($upperA, 'TOTAL ') || str_contains($upperA, 'JUMLAH')) {
+                    if ($inRekapBlock && ($upperA === 'TOTAL' || str_starts_with($upperA, 'TOTAL '))) {
+                        $inRekapBlock = false;
+                        $currentEntity = null;
+                    }
+
+                    continue;
+                }
+
+                if (! $hasColBValue) {
+                    $detectedEntity = $this->resolveFmcgCostEntityCode($upperA);
+                    if ($detectedEntity !== null) {
+                        $inRekapBlock = false;
+                        $currentEntity = $detectedEntity;
+
+                        continue;
+                    }
+                }
+
+                if ($inRekapBlock || $currentEntity === null) {
+                    continue;
+                }
+
+                $amount = $this->cleanNumeric($colB ?? 0);
+                if (abs($amount) < 0.01) {
+                    continue;
+                }
+
+                [$accCode, $accName] = $this->resolveFmcgCostAccount($upperA);
+
+                $this->addAggregated(
+                    $aggregated,
+                    'fmcg',
+                    $currentEntity,
+                    $sheetPeriod,
+                    'pnl',
+                    'opex',
+                    $accCode,
+                    $accName,
+                    $amount,
+                    "Laporan Biaya Unilever ({$name} / {$ws->getTitle()})"
+                );
+
+                $periodsFound[$sheetPeriod] = true;
+                $sheetDepos[$currentEntity] = true;
+                $sheetTotal += $amount;
+                $totalAmount += $amount;
+            }
+
+            if ($sheetTotal > 0) {
+                $filesSummary[] = "{$name} [{$ws->getTitle()}]: ".count($sheetDepos).' depo biaya ('.implode(', ', array_keys($sheetDepos)).'), total OPEX Rp '.number_format($sheetTotal, 0, ',', '.').'.';
+            }
+        }
+
+        $spreadsheet->disconnectWorksheets();
+        unset($spreadsheet);
+
+        if ($totalAmount <= 0 && ! empty($skippedByPeriod)) {
+            return [
+                'parsed' => false,
+                'warning' => "File '{$name}' hanya berisi periode ".implode(', ', $skippedByPeriod)." (bukan {$targetPeriod}) sehingga dilewati.",
+            ];
+        }
+
+        if ($totalAmount <= 0) {
+            throw new \InvalidArgumentException("File '{$name}' terdeteksi sebagai Laporan Biaya Unilever, tetapi tidak ada rincian biaya depo yang terbaca.");
+        }
+
+        return [
+            'parsed' => true,
+            'warning' => null,
+        ];
+    }
+
+    /**
+     * Resolusi periode laporan biaya Unilever dari sel tanggal (A2..A4) atau judul sheet.
+     */
+    protected function resolveFmcgCostSheetPeriod(Worksheet $ws, string $fallbackPeriod): string
+    {
+        foreach (['A2', 'A3', 'A4'] as $coord) {
+            $raw = $ws->getCell($coord)->getValue();
+            if ($raw === null || $raw === '') {
+                continue;
+            }
+            $dt = $this->parseFlexibleDate($raw);
+            if ($dt !== null) {
+                return $dt->format('Y-m-01');
+            }
+        }
+
+        $title = strtolower(trim($ws->getTitle()));
+        if (preg_match('/(januari|jan|februari|feb|maret|mar|april|apr|mei|may|juni|jun|juli|jul|agustus|agt|aug|september|sep|oktober|okt|oct|november|nov|desember|des|dec)\s+(\d{4})/', $title, $m)) {
+            $monthMap = [
+                'januari' => '01', 'jan' => '01',
+                'februari' => '02', 'feb' => '02',
+                'maret' => '03', 'mar' => '03',
+                'april' => '04', 'apr' => '04',
+                'mei' => '05', 'may' => '05',
+                'juni' => '06', 'jun' => '06',
+                'juli' => '07', 'jul' => '07',
+                'agustus' => '08', 'agt' => '08', 'aug' => '08',
+                'september' => '09', 'sep' => '09',
+                'oktober' => '10', 'okt' => '10', 'oct' => '10',
+                'november' => '11', 'nov' => '11',
+                'desember' => '12', 'des' => '12', 'dec' => '12',
+            ];
+            $mo = $monthMap[$m[1]] ?? null;
+            if ($mo !== null) {
+                return $m[2].'-'.$mo.'-01';
+            }
+        }
+
+        return $fallbackPeriod;
+    }
+
+    /**
+     * Pemetaan nama depo laporan biaya Unilever ke kode entitas Global FA.
+     */
+    protected function resolveFmcgCostEntityCode(string $upperText): ?string
+    {
+        if (str_contains($upperText, 'PEMALANG') || str_contains($upperText, 'PML')) {
+            return (str_contains($upperText, 'MT') && ! str_contains($upperText, 'GT')) ? 'PML_MT' : 'PML_GT';
+        }
+        if (str_contains($upperText, 'RANDUDONGKAL') || str_contains($upperText, 'RDK')) {
+            return 'RDK';
+        }
+        if (str_contains($upperText, 'BANYUMAS') || str_contains($upperText, 'BMG')) {
+            return 'BMG';
+        }
+        if (str_contains($upperText, 'PURWOKERTO') || str_contains($upperText, 'PWT')) {
+            return 'PWT';
+        }
+        if (str_contains($upperText, 'WELERI') || str_contains($upperText, 'WLR')) {
+            return 'WLR';
+        }
+        if (str_contains($upperText, 'PURWOREJO') || str_contains($upperText, 'PWJ')) {
+            return 'PWJ';
+        }
+        if (str_contains($upperText, 'PEKALONGAN') || str_contains($upperText, 'PKL')) {
+            return 'PKL';
+        }
+        if (str_contains($upperText, 'KEBUMEN') || str_contains($upperText, 'KBM')) {
+            return 'KBM';
+        }
+        if (str_contains($upperText, 'HEAD OFFICE') || str_contains($upperText, 'MJP_HO') || str_contains($upperText, 'MJP HO') || preg_match('/\bHO\b/', $upperText)) {
+            return 'MJP_HO';
+        }
+
+        return null;
+    }
+
+    /**
+     * Pemetaan baris rincian biaya Unilever ke kode dan nama akun OPEX sementara.
+     *
+     * @return array{0: string, 1: string}
+     */
+    protected function resolveFmcgCostAccount(string $upperText): array
+    {
+        if (str_contains($upperText, 'GAJI')) {
+            return ['6000-01-001', 'Gaji Staff Unilever (Sementara)'];
+        }
+        if (str_contains($upperText, 'BANK')) {
+            return ['6000-02-001', 'Biaya Bank Unilever (Sementara)'];
+        }
+        if (str_contains($upperText, 'KAS KECIL') || str_contains($upperText, 'KAS')) {
+            return ['6000-02-002', 'Biaya Kas Kecil Unilever (Sementara)'];
+        }
+
+        return ['6000-99-001', 'Biaya Operasional Lain Unilever (Sementara)'];
     }
 
     /**
@@ -1482,33 +1768,70 @@ class TempImportService
         $filesSummary = [];
 
         $hasKasir = false;
+        $hasRincianDaily = false;
+        $hasBankFile = false;
+        $auditClosingStock = null;
+        $auditCashTotal = null;
+        $auditFileName = null;
         $channelTotals = ['edc' => 0.0, 'link' => 0.0, 'gopay' => 0.0, 'shoppefood' => 0.0, 'setor' => 0.0];
 
+        $fileMeta = [];
         foreach ($files as $file) {
-            $path = $file['path'];
-            $name = $file['name'];
-            $reader = IOFactory::createReaderForFile($path);
-            $reader->setReadDataOnly(true);
-            $sheetNames = $reader->listWorksheetNames($path);
+            $reader = IOFactory::createReaderForFile($file['path']);
+            $sheetNames = $reader->listWorksheetNames($file['path']);
             $upperSheets = array_map(fn (string $s): string => strtoupper(trim($s)), $sheetNames);
+            if ($this->isDkkRincianDailySheets($upperSheets)) {
+                $hasRincianDaily = true;
+            }
+            if ($this->isDkkBankSheets($upperSheets)) {
+                $hasBankFile = true;
+            }
+            $fileMeta[] = [
+                'file' => $file,
+                'sheets' => $sheetNames,
+                'upper' => $upperSheets,
+            ];
+        }
 
-            if (in_array('KAS KASIR', $upperSheets, true)) {
+        foreach ($fileMeta as $meta) {
+            $path = $meta['file']['path'];
+            $name = $meta['file']['name'];
+            $sheetNames = $meta['sheets'];
+            $upperSheets = $meta['upper'];
+
+            if (in_array('KAS KASIR', $upperSheets, true) && ! $this->isDkkAuditSheets($upperSheets)) {
                 $hasKasir = true;
                 $targetSheet = $sheetNames[array_search('KAS KASIR', $upperSheets, true)];
-                $reader->setLoadSheetsOnly([$targetSheet]);
-                $ws = $reader->load($path)->getSheet(0);
                 $matched = 0;
+                $fromSerial = (float) ExcelDate::PHPToExcel($dateFrom->copy()->startOfDay());
+                $toSerial = (float) ExcelDate::PHPToExcel($dateTo->copy()->endOfDay());
 
-                $maxRow = $ws->getHighestDataRow();
-                for ($r = 2; $r <= $maxRow; $r++) {
-                    $dt = $this->parseFlexibleDate($ws->getCell('A'.$r)->getValue());
-                    if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
-                        continue;
+                $processKasirRow = function (mixed $rawDate, mixed $rawJenis, mixed $rawMasuk, mixed $rawKeluar) use (
+                    $fromSerial,
+                    $toSerial,
+                    $dateFrom,
+                    $dateTo,
+                    $targetPeriod,
+                    $name,
+                    &$aggregated,
+                    &$channelTotals,
+                    &$matched
+                ): void {
+                    if (is_numeric($rawDate)) {
+                        $numDate = (float) $rawDate;
+                        if ($numDate < $fromSerial || $numDate > $toSerial) {
+                            return;
+                        }
+                    } else {
+                        $dt = $this->parseFlexibleDate($rawDate);
+                        if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                            return;
+                        }
                     }
 
-                    $jenis = strtolower(trim((string) $ws->getCell('B'.$r)->getValue()));
-                    $masuk = $this->readSheetNumeric($ws, 'C'.$r);
-                    $keluar = $this->readSheetNumeric($ws, 'D'.$r);
+                    $jenis = strtolower(trim((string) $rawJenis));
+                    $masuk = $this->cleanNumeric($rawMasuk);
+                    $keluar = $this->cleanNumeric($rawKeluar);
 
                     if ($jenis === 'pemasukan' && $masuk > 0) {
                         $matched++;
@@ -1516,38 +1839,134 @@ class TempImportService
                     } elseif (isset($channelTotals[$jenis]) && $keluar > 0) {
                         $channelTotals[$jenis] += $keluar;
                     }
+                };
+
+                if ($this->isZipXlsx($path)) {
+                    $this->streamXlsxSheet($path, function (array $row, int $rn) use ($processKasirRow): bool {
+                        if ($rn >= 2) {
+                            $processKasirRow($row[0] ?? null, $row[1] ?? '', $row[2] ?? 0, $row[3] ?? 0);
+                        }
+
+                        return true;
+                    }, $targetSheet);
+                } else {
+                    $ws = $this->loadSingleSheetReadOnly($path, $targetSheet);
+                    for ($r = 2; $r <= $ws->getHighestDataRow(); $r++) {
+                        $processKasirRow(
+                            $ws->getCell('A'.$r)->getValue(),
+                            $ws->getCell('B'.$r)->getValue(),
+                            $this->readSheetNumeric($ws, 'C'.$r),
+                            $this->readSheetNumeric($ws, 'D'.$r)
+                        );
+                    }
                 }
 
                 $filesSummary[] = "{$name} [{$targetSheet}]: {$matched} transaksi pemasukan kasir ({$dateFrom->format('d M')} – {$dateTo->format('d M Y')})";
-            } elseif (in_array('KAS BESAR', $upperSheets, true)) {
+            } elseif (in_array('KAS BESAR', $upperSheets, true) && ! in_array('PENDAPATAN', $upperSheets, true)) {
                 $targetSheet = $sheetNames[array_search('KAS BESAR', $upperSheets, true)];
-                $reader->setLoadSheetsOnly([$targetSheet]);
-                $ws = $reader->load($path)->getSheet(0);
                 $matchedExp = 0;
+                $fromSerial = (float) ExcelDate::PHPToExcel($dateFrom->copy()->startOfDay());
+                $toSerial = (float) ExcelDate::PHPToExcel($dateTo->copy()->endOfDay());
 
-                $maxRow = $ws->getHighestDataRow();
-                for ($r = 7; $r <= $maxRow; $r++) {
-                    $dt = $this->parseFlexibleDate($ws->getCell('A'.$r)->getValue());
-                    if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
-                        continue;
+                $processKbRow = function (mixed $rawDate, mixed $rawKet, mixed $rawType, mixed $rawKredit) use (
+                    $fromSerial,
+                    $toSerial,
+                    $dateFrom,
+                    $dateTo,
+                    $targetPeriod,
+                    $name,
+                    &$aggregated,
+                    &$matchedExp
+                ): void {
+                    if (is_numeric($rawDate)) {
+                        $numDate = (float) $rawDate;
+                        if ($numDate < $fromSerial || $numDate > $toSerial) {
+                            return;
+                        }
+                    } else {
+                        $dt = $this->parseFlexibleDate($rawDate);
+                        if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                            return;
+                        }
                     }
 
-                    $ket = trim((string) $ws->getCell('B'.$r)->getValue());
-                    $type = strtolower(trim((string) $ws->getCell('D'.$r)->getValue()));
-                    $kredit = $this->readSheetNumeric($ws, 'F'.$r);
+                    $ket = trim((string) $rawKet);
+                    $type = strtolower(trim((string) $rawType));
+                    $kredit = $this->cleanNumeric($rawKredit);
 
-                    // Abaikan omset/setoran di Kas Besar agar tidak dobel dengan Kas Kasir, dan abaikan transfer internal ke kas belanja/bank
                     if ($kredit <= 0 || str_contains($type, 'setor') || str_contains($type, 'kas ') || str_contains(strtolower($ket), 'setor') || str_contains(strtolower($ket), 'kas belanja')) {
-                        continue;
+                        return;
                     }
 
                     $matchedExp++;
                     $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6000-09', 'Biaya Kas Besar Café DKK (Sementara)', $kredit, "Kas Besar: {$name}");
+                };
+
+                if ($this->isZipXlsx($path)) {
+                    $this->streamXlsxSheet($path, function (array $row, int $rn) use ($processKbRow): bool {
+                        if ($rn >= 7) {
+                            $processKbRow($row[0] ?? null, $row[1] ?? '', $row[3] ?? '', $row[5] ?? 0);
+                        }
+
+                        return true;
+                    }, $targetSheet);
+                } else {
+                    $ws = $this->loadSingleSheetReadOnly($path, $targetSheet);
+                    for ($r = 7; $r <= $ws->getHighestDataRow(); $r++) {
+                        $processKbRow(
+                            $ws->getCell('A'.$r)->getValue(),
+                            $ws->getCell('B'.$r)->getValue(),
+                            $ws->getCell('D'.$r)->getValue(),
+                            $this->readSheetNumeric($ws, 'F'.$r)
+                        );
+                    }
                 }
 
-                $filesSummary[] = "{$name} [{$targetSheet}]: {$matchedExp} transaksi pengeluaran operasional non-setoran";
+                $filesSummary[] = "{$name} [{$targetSheet}]: {$matchedExp} transaksi biaya kas besar non-setoran";
+            } elseif ($this->isDkkRincianDailySheets($upperSheets)) {
+                $filesSummary[] = $this->parseDkkBelanjaDailySummary($path, $name, $sheetNames, $upperSheets, $targetPeriod, $dateFrom, $dateTo, $aggregated);
+            } elseif (in_array('DAILY', $upperSheets, true) && in_array('00', $upperSheets, true)) {
+                if ($hasRincianDaily) {
+                    $info[] = "{$name} otomatis dilewati karena RINCIAN BULANAN BELANJA DAILY sudah disertakan (mencegah dobel).";
+                } else {
+                    $filesSummary[] = $this->parseDkkRawDailySheet($path, $name, $sheetNames, $upperSheets, $targetPeriod, $dateFrom, $dateTo, $aggregated);
+                }
+            } elseif ($this->isDkkGudangBesarSheets($upperSheets)) {
+                $filesSummary[] = $this->parseDkkGudangBesarFiles($path, $name, $sheetNames, $upperSheets, $targetPeriod, $dateFrom, $dateTo, $aggregated);
+            } elseif ($this->isDkkAuditSheets($upperSheets)) {
+                $auditRes = $this->parseDkkAuditStockSheet($path, $sheetNames, $upperSheets);
+                $auditClosingStock = $auditRes['stock_total'];
+                $auditCashTotal = $auditRes['cash_total'];
+                $auditFileName = $name;
+                $filesSummary[] = "{$name}: Stok akhir teraudit Rp ".number_format($auditClosingStock, 0, ',', '.').', Kas teraudit Rp '.number_format($auditCashTotal, 0, ',', '.');
+            } elseif ($this->isDkkBankSheets($upperSheets)) {
+                $bankRes = $this->parseDkkBankMutationFile($path, $name, $sheetNames, $targetPeriod, $dateFrom, $dateTo, $aggregated);
+                $filesSummary[] = $bankRes['summary'];
+                if ($bankRes['prior_debt_skipped'] > 0) {
+                    $info[] = "{$name}: Pelunasan hutang bulan sebelumnya (Gaji/Gudang Besar) sebesar Rp ".number_format($bankRes['prior_debt_skipped'], 0, ',', '.').' otomatis dikecualikan agar tidak dobel.';
+                }
             } else {
-                $warnings[] = "File '{$name}' tidak memiliki sheet 'kas kasir' maupun 'KAS BESAR' dan dilewati.";
+                $warnings[] = "File '{$name}' tidak dikenali sebagai berkas Café DKK dan dilewati.";
+            }
+        }
+
+        if ($auditClosingStock !== null) {
+            $prevPeriod = Carbon::parse($targetPeriod)->subMonth()->format('Y-m-d');
+            $openingStock = (float) GlobalFinancialRecord::query()
+                ->where('business_unit_code', 'dkk')
+                ->whereDate('period', $prevPeriod)
+                ->where('report_type', 'balance_sheet')
+                ->whereIn('account_code', ['1014', '1015'])
+                ->sum('amount');
+
+            if ($openingStock > 0) {
+                $stockAdj = round($openingStock - $auditClosingStock, 2);
+                if (abs($stockAdj) >= 0.01) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'cogs', '5000-03', 'Penyesuaian Persediaan (Stok Awal - Stok Akhir Audit)', $stockAdj, "Audit Stok ({$auditFileName})");
+                }
+                $info[] = 'Penyesuaian HPP Persediaan: Stok Awal Okt Rp '.number_format($openingStock, 0, ',', '.').' − Stok Akhir Audit Rp '.number_format($auditClosingStock, 0, ',', '.').' = Rp '.number_format($stockAdj, 0, ',', '.');
+            } else {
+                $info[] = 'Stok Akhir Audit terdeteksi Rp '.number_format($auditClosingStock, 0, ',', '.').' (penyesuaian stok HPP dilewati karena Neraca bulan sebelumnya belum ada di database).';
             }
         }
 
@@ -1561,7 +1980,11 @@ class TempImportService
             $warnings[] = 'Kas Kasir DKK.xlsx tidak diunggah — omset kasir tidak dimasukkan (omset Shift Pagi/Siang di Kas Besar sengaja diabaikan untuk mencegah dobel).';
         }
 
-        $warnings[] = 'Rincian Belanja Bahan (HPP) & Rincian Biaya bulanan di PNL 2026.xlsx belum masuk jika periode belum closing.';
+        if ($hasBankFile) {
+            $warnings[] = 'Hutang Gaji Staf & Hutang Tagihan Gudang Besar akrual akhir bulan (jika belum dibayar pada bulan berjalan) tetap menunggu closing final di PNL 2026.xlsx.';
+        } else {
+            $warnings[] = 'Mutasi Bank DKK.xlsx tidak diunggah — biaya listrik/gaji transfer bank belum termasuk.';
+        }
 
         return [
             'mode' => 'dkk',
@@ -1573,6 +1996,544 @@ class TempImportService
             'warnings' => $warnings,
             'records' => array_values($aggregated),
         ];
+    }
+
+    protected function loadSingleSheetReadOnly(string $path, string $sheetName): Worksheet
+    {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        if (method_exists($reader, 'setLoadSheetsOnly')) {
+            $reader->setLoadSheetsOnly([$sheetName]);
+        }
+
+        return $reader->load($path)->getSheetByName($sheetName) ?? $reader->load($path)->getSheet(0);
+    }
+
+    /**
+     * @param  array<int, string>  $upperSheets
+     */
+    protected function isDkkRincianDailySheets(array $upperSheets): bool
+    {
+        return in_array('BAR', $upperSheets, true) && in_array('DAPUR', $upperSheets, true) && in_array('OVERHEAD', $upperSheets, true);
+    }
+
+    /**
+     * @param  array<int, string>  $upperSheets
+     */
+    protected function isDkkGudangBesarSheets(array $upperSheets): bool
+    {
+        return in_array('BAHAN BAKU', $upperSheets, true) && in_array('GELATO', $upperSheets, true) && in_array('OTHER', $upperSheets, true);
+    }
+
+    /**
+     * @param  array<int, string>  $upperSheets
+     */
+    protected function isDkkAuditSheets(array $upperSheets): bool
+    {
+        return in_array('STOK GUDANG DKK', $upperSheets, true) || in_array('STOK KITCHEN', $upperSheets, true);
+    }
+
+    /**
+     * @param  array<int, string>  $upperSheets
+     */
+    protected function isDkkBankSheets(array $upperSheets): bool
+    {
+        foreach ($upperSheets as $s) {
+            if (str_contains($s, 'IVAN D. BCA') || str_contains($s, 'EDC BTN')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Baca RINCIAN BULANAN BELANJA DAILY (kolom kas harian B..E agar tidak dobel dengan transfer bank).
+     *
+     * @param  array<int, string>  $sheetNames
+     * @param  array<int, string>  $upperSheets
+     * @param  array<string, array<string, mixed>>  $aggregated
+     */
+    protected function parseDkkBelanjaDailySummary(
+        string $path,
+        string $name,
+        array $sheetNames,
+        array $upperSheets,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated
+    ): string {
+        $ss = IOFactory::load($path);
+        $cogsTotal = 0.0;
+        $opexTotal = 0.0;
+        $rowsCount = 0;
+
+        foreach ($sheetNames as $idx => $sName) {
+            $uName = $upperSheets[$idx];
+            if (! in_array($uName, ['BAR', 'DAPUR', 'LAIN-LAIN', 'ATK', 'OVERHEAD'], true)) {
+                continue;
+            }
+            $ws = $ss->getSheetByName($sName);
+            if (! $ws) {
+                continue;
+            }
+
+            $isCogs = in_array($uName, ['BAR', 'DAPUR'], true);
+            for ($r = 5; $r <= $ws->getHighestDataRow(); $r++) {
+                $dt = $this->parseFlexibleDate($ws->getCell('B'.$r)->getValue());
+                if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                    continue;
+                }
+                $item = trim((string) $ws->getCell('C'.$r)->getValue());
+                if ($item === '' || stripos($item, 'total') !== false) {
+                    continue;
+                }
+                $amt = $this->readSheetNumeric($ws, 'E'.$r);
+                if ($amt <= 0) {
+                    continue;
+                }
+                $rowsCount++;
+                if ($isCogs) {
+                    $cogsTotal += $amt;
+                } else {
+                    $opexTotal += $amt;
+                }
+            }
+        }
+
+        if ($cogsTotal > 0) {
+            $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'cogs', '5000-02', 'Belanja Pasar/Daily Bar & Dapur (Sementara)', $cogsTotal, "Belanja Daily: {$name}");
+        }
+        if ($opexTotal > 0) {
+            $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6000-10', 'Biaya Belanja Daily (Lain-lain, ATK, Overhead)', $opexTotal, "Belanja Daily: {$name}");
+        }
+
+        return "{$name}: {$rowsCount} item belanja harian (Bahan Rp ".number_format($cogsTotal, 0, ',', '.').', Biaya Rp '.number_format($opexTotal, 0, ',', '.').')';
+    }
+
+    /**
+     * Fallback pembacaan Daily mentah jika RINCIAN BULANAN BELANJA DAILY tidak diunggah.
+     *
+     * @param  array<int, string>  $sheetNames
+     * @param  array<int, string>  $upperSheets
+     * @param  array<string, array<string, mixed>>  $aggregated
+     */
+    protected function parseDkkRawDailySheet(
+        string $path,
+        string $name,
+        array $sheetNames,
+        array $upperSheets,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated
+    ): string {
+        $ss = IOFactory::load($path);
+        $s00 = $ss->getSheetByName($sheetNames[array_search('00', $upperSheets, true)]);
+        $sDaily = $ss->getSheetByName($sheetNames[array_search('DAILY', $upperSheets, true)]);
+
+        $groupLookup = [];
+        if ($s00) {
+            for ($r = 3; $r <= $s00->getHighestDataRow(); $r++) {
+                $id = trim((string) $s00->getCell('B'.$r)->getValue());
+                $grp = strtoupper(trim((string) $s00->getCell('D'.$r)->getValue()));
+                if ($id !== '' && $grp !== '') {
+                    $groupLookup[$id] = $grp;
+                }
+            }
+        }
+
+        $cogsTotal = 0.0;
+        $opexTotal = 0.0;
+        $rowsCount = 0;
+
+        if ($sDaily) {
+            for ($r = 5; $r <= $sDaily->getHighestDataRow(); $r++) {
+                $dt = $this->parseFlexibleDate($sDaily->getCell('B'.$r)->getValue());
+                if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                    continue;
+                }
+                $id = trim((string) $sDaily->getCell('C'.$r)->getValue());
+                $grp = $groupLookup[$id] ?? strtoupper(trim((string) $sDaily->getCell('E'.$r)->getValue()));
+                if ($grp === '-' || $grp === 'KAS') {
+                    continue;
+                }
+                $amt = $this->readSheetNumeric($sDaily, 'I'.$r);
+                if ($amt <= 0) {
+                    $amt = $this->readSheetNumeric($sDaily, 'F'.$r) * $this->readSheetNumeric($sDaily, 'G'.$r);
+                }
+                if ($amt <= 0) {
+                    continue;
+                }
+                $rowsCount++;
+                if (in_array($grp, ['BAR', 'DAPUR'], true)) {
+                    $cogsTotal += $amt;
+                } else {
+                    $opexTotal += $amt;
+                }
+            }
+        }
+
+        if ($cogsTotal > 0) {
+            $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'cogs', '5000-02', 'Belanja Pasar/Daily Bar & Dapur (Sementara)', $cogsTotal, "Daily: {$name}");
+        }
+        if ($opexTotal > 0) {
+            $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6000-10', 'Biaya Belanja Daily (Lain-lain, ATK, Overhead)', $opexTotal, "Daily: {$name}");
+        }
+
+        return "{$name} [DAILY]: {$rowsCount} transaksi (Bahan Rp ".number_format($cogsTotal, 0, ',', '.').', Biaya Rp '.number_format($opexTotal, 0, ',', '.').')';
+    }
+
+    /**
+     * Baca RINCIAN BULANAN GUDANG BESAR (Bahan Baku & Gelato -> HPP; Other -> Biaya Packing Resto).
+     *
+     * @param  array<int, string>  $sheetNames
+     * @param  array<int, string>  $upperSheets
+     * @param  array<string, array<string, mixed>>  $aggregated
+     */
+    protected function parseDkkGudangBesarFiles(
+        string $path,
+        string $name,
+        array $sheetNames,
+        array $upperSheets,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated
+    ): string {
+        $ss = IOFactory::load($path);
+        $bahanTotal = 0.0;
+        $otherTotal = 0.0;
+        $rowsCount = 0;
+
+        foreach ([
+            ['sheet' => 'BAHAN BAKU', 'dateCol' => 'C', 'itemCol' => 'D', 'amtCol' => 'G', 'target' => 'cogs'],
+            ['sheet' => 'GELATO', 'dateCol' => 'B', 'itemCol' => 'C', 'amtCol' => 'F', 'target' => 'cogs'],
+            ['sheet' => 'OTHER', 'dateCol' => 'B', 'itemCol' => 'C', 'amtCol' => 'F', 'target' => 'other'],
+        ] as $cfg) {
+            $idx = array_search($cfg['sheet'], $upperSheets, true);
+            if ($idx === false) {
+                continue;
+            }
+            $ws = $ss->getSheetByName($sheetNames[$idx]);
+            if (! $ws) {
+                continue;
+            }
+            for ($r = 5; $r <= $ws->getHighestDataRow(); $r++) {
+                $dt = $this->parseFlexibleDate($ws->getCell($cfg['dateCol'].$r)->getValue());
+                if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                    continue;
+                }
+                $item = trim((string) $ws->getCell($cfg['itemCol'].$r)->getValue());
+                if ($item === '' || stripos($item, 'total') !== false) {
+                    continue;
+                }
+                $amt = $this->readSheetNumeric($ws, $cfg['amtCol'].$r);
+                if ($amt <= 0) {
+                    continue;
+                }
+                $rowsCount++;
+                if ($cfg['target'] === 'cogs') {
+                    $bahanTotal += $amt;
+                } else {
+                    $otherTotal += $amt;
+                }
+            }
+        }
+
+        if ($bahanTotal > 0) {
+            $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'cogs', '5000-01', 'Belanja Gudang Besar (Bahan Baku & Gelato)', $bahanTotal, "Gudang Besar: {$name}");
+        }
+        if ($otherTotal > 0) {
+            $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6090', 'Biaya Packing dan Perlengkapan Resto (Gudang Besar)', $otherTotal, "Gudang Besar: {$name}");
+        }
+
+        return "{$name}: {$rowsCount} item Gudang Besar (Bahan Rp ".number_format($bahanTotal, 0, ',', '.').', Packing Rp '.number_format($otherTotal, 0, ',', '.').')';
+    }
+
+    /**
+     * Baca Laporan Hasil Audit DKK (nilai stok akhir & kas fisik tanpa memuat sheet Foto).
+     *
+     * @param  array<int, string>  $sheetNames
+     * @param  array<int, string>  $upperSheets
+     * @return array{stock_total: float, cash_total: float}
+     */
+    protected function parseDkkAuditStockSheet(string $path, array $sheetNames, array $upperSheets): array
+    {
+        $wantedUpper = ['STOK GUDANG DKK', 'STOK KITCHEN', 'STOK BAR', 'STOK GELATO', 'KAS KASIR', 'KAS DIREKSI', 'KAS BELANJA', 'KAS ROKOK'];
+        $loadOnly = [];
+        foreach ($sheetNames as $idx => $sName) {
+            if (in_array($upperSheets[$idx], $wantedUpper, true)) {
+                $loadOnly[] = $sName;
+            }
+        }
+
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        if (! empty($loadOnly) && method_exists($reader, 'setLoadSheetsOnly')) {
+            $reader->setLoadSheetsOnly($loadOnly);
+        }
+        $ss = $reader->load($path);
+
+        $stockTotal = 0.0;
+        if (($idx = array_search('STOK GUDANG DKK', $upperSheets, true)) !== false && ($ws = $ss->getSheetByName($sheetNames[$idx]))) {
+            for ($r = 7; $r <= $ws->getHighestDataRow(); $r++) {
+                $item = trim((string) $ws->getCell('B'.$r)->getValue());
+                if ($item === '' || stripos($item, 'mengetahui') !== false) {
+                    continue;
+                }
+                $price = $this->readSheetNumeric($ws, 'F'.$r);
+                $qty = $this->readSheetNumeric($ws, 'H'.$r) ?: $this->readSheetNumeric($ws, 'G'.$r);
+                if ($price > 0 && $qty > 0) {
+                    $stockTotal += $price * $qty;
+                }
+            }
+        }
+
+        if (($idx = array_search('STOK KITCHEN', $upperSheets, true)) !== false && ($ws = $ss->getSheetByName($sheetNames[$idx]))) {
+            for ($r = 6; $r <= $ws->getHighestDataRow(); $r++) {
+                $item = trim((string) $ws->getCell('B'.$r)->getValue());
+                $amt = $this->readSheetNumeric($ws, 'G'.$r);
+                if ($item !== '' && stripos($item, 'total') === false && $amt > 0) {
+                    $stockTotal += $amt;
+                }
+            }
+        }
+
+        foreach ([['sheet' => 'STOK BAR', 'col' => 'I', 'itemCol' => 'D'], ['sheet' => 'STOK GELATO', 'col' => 'F', 'itemCol' => 'B']] as $cfg) {
+            if (($idx = array_search($cfg['sheet'], $upperSheets, true)) !== false && ($ws = $ss->getSheetByName($sheetNames[$idx]))) {
+                $maxR = $ws->getHighestDataRow();
+                $totalCell = $this->readSheetNumeric($ws, $cfg['col'].$maxR);
+                if ($totalCell > 0 && trim((string) $ws->getCell($cfg['itemCol'].$maxR)->getValue()) === '') {
+                    $stockTotal += $totalCell;
+                } else {
+                    for ($r = 5; $r <= $maxR; $r++) {
+                        $item = trim((string) $ws->getCell($cfg['itemCol'].$r)->getValue());
+                        $amt = $this->readSheetNumeric($ws, $cfg['col'].$r);
+                        if ($item !== '' && stripos($item, 'total') === false && $amt > 0) {
+                            $stockTotal += $amt;
+                        }
+                    }
+                }
+            }
+        }
+
+        $cashTotal = 0.0;
+        foreach (['KAS KASIR', 'KAS DIREKSI', 'KAS BELANJA', 'KAS ROKOK'] as $kUpper) {
+            if (($idx = array_search($kUpper, $upperSheets, true)) !== false && ($ws = $ss->getSheetByName($sheetNames[$idx]))) {
+                for ($r = 35; $r <= min(50, $ws->getHighestDataRow()); $r++) {
+                    $lbl = strtolower(trim((string) $ws->getCell('D'.$r)->getValue()));
+                    if (str_contains($lbl, 'total phisik')) {
+                        $cashTotal += $this->readSheetNumeric($ws, 'K'.$r);
+                        break;
+                    }
+                }
+            }
+        }
+
+        return [
+            'stock_total' => round($stockTotal, 2),
+            'cash_total' => round($cashTotal, 2),
+        ];
+    }
+
+    /**
+     * Baca Mutasi Bank DKK.xlsx (hanya sheet aktif, kecualikan transfer internal & pelunasan hutang bulan lalu).
+     *
+     * @param  array<int, string>  $sheetNames
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @return array{summary: string, prior_debt_skipped: float}
+     */
+    protected function parseDkkBankMutationFile(
+        string $path,
+        string $name,
+        array $sheetNames,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated
+    ): array {
+        $activeTargets = [];
+        foreach ($sheetNames as $sName) {
+            $u = strtoupper($sName);
+            if (str_contains($u, 'IVAN D. BCA') || str_contains($u, 'EDC BCA') || str_contains($u, 'EDC BTN') || $u === 'BRI') {
+                $activeTargets[] = $sName;
+            }
+        }
+
+        $prevMonthId = strtolower(Carbon::parse($targetPeriod)->subMonth()->locale('id')->translatedFormat('F'));
+        $fromSerial = (float) ExcelDate::PHPToExcel($dateFrom->copy()->startOfDay());
+        $toSerial = (float) ExcelDate::PHPToExcel($dateTo->copy()->endOfDay());
+        $priorDebtSkipped = 0.0;
+        $txCount = 0;
+
+        $handleSheetRows = function (string $sName, callable $iterateRows) use (
+            $name,
+            $targetPeriod,
+            $dateFrom,
+            $dateTo,
+            $fromSerial,
+            $toSerial,
+            $prevMonthId,
+            &$priorDebtSkipped,
+            &$txCount,
+            &$aggregated
+        ): void {
+            $debIdx = 3; // D
+            $kreIdx = 4; // E
+            $hasCatCol = true;
+
+            $iterateRows(function (array $row, int $rn) use (
+                $sName,
+                $name,
+                $targetPeriod,
+                $dateFrom,
+                $dateTo,
+                $fromSerial,
+                $toSerial,
+                $prevMonthId,
+                &$debIdx,
+                &$kreIdx,
+                &$hasCatCol,
+                &$priorDebtSkipped,
+                &$txCount,
+                &$aggregated
+            ): void {
+                if ($rn <= 4) {
+                    foreach ($row as $colIdx => $cellVal) {
+                        $label = strtoupper(trim((string) $cellVal));
+                        if ($label === 'DEBIT' || $label === 'DEBET') {
+                            $debIdx = (int) $colIdx;
+                            $hasCatCol = $debIdx >= 3;
+                        } elseif ($label === 'KREDIT') {
+                            $kreIdx = (int) $colIdx;
+                        }
+                    }
+
+                    return;
+                }
+
+                $rawDate = $row[0] ?? null;
+                if ($rawDate === null || $rawDate === '') {
+                    return;
+                }
+                if (is_numeric($rawDate)) {
+                    $numDate = (float) $rawDate;
+                    if ($numDate < $fromSerial || $numDate > $toSerial) {
+                        return;
+                    }
+                } else {
+                    $dt = $this->parseFlexibleDate($rawDate);
+                    if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                        return;
+                    }
+                }
+
+                $ket = trim((string) ($row[1] ?? ''));
+                $ketLow = strtolower($ket);
+                $cat = $hasCatCol ? strtoupper(trim((string) ($row[2] ?? ''))) : '';
+                $catLow = strtolower($cat);
+
+                $deb = $this->cleanNumeric($row[$debIdx] ?? 0);
+                $kre = $this->cleanNumeric($row[$kreIdx] ?? 0);
+
+                if (in_array($cat, ['SETORAN DARI KAS BESAR', 'PEMINDAHAN', 'KAS', '-/+', 'SHOPEEPAY', 'GRAB', 'GOPAY'], true)
+                    || str_contains($ketLow, 'bca finance')
+                    || str_starts_with($ketLow, 'setor')) {
+                    return;
+                }
+
+                if ($kre > 0 && $prevMonthId !== '' && (str_contains($catLow, $prevMonthId) || str_contains($ketLow, $prevMonthId))
+                    && (str_contains($catLow, 'gaji') || str_contains($catLow, 'gudang besar'))) {
+                    $priorDebtSkipped += $kre;
+
+                    return;
+                }
+
+                if ($deb > 0 && ($cat === 'PENDAPATAN' || ($cat === 'BANK' && ! str_contains($ketLow, 'kr otomatis')) || (! $hasCatCol && str_contains($ketLow, 'bunga')))) {
+                    $txCount++;
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'other_income', '9001', 'Pendapatan Bunga & Lain-lain Bank (Sementara)', $deb, "Bank ({$sName}): {$name}");
+                }
+
+                if ($kre <= 0) {
+                    return;
+                }
+
+                // Abaikan mutasi tanpa kategori (umumnya settlement/pemindahan antar rekening EDC) kecuali adm/pajak bank eksplisit
+                if ($cat === '' && ! str_starts_with($ketLow, 'biaya adm') && ! str_starts_with($ketLow, 'biaya transfer') && ! str_starts_with($ketLow, 'pajak bunga')) {
+                    return;
+                }
+
+                $txCount++;
+                if (str_contains($catLow, 'lpg') || str_contains($catLow, 'telor') || str_contains($ketLow, 'lpg') || str_contains($ketLow, 'telor') || str_contains($ketLow, 'monin')) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'cogs', '5000-02', 'Belanja Bahan Bank (LPG, Telor, Monin)', $kre, "Bank ({$sName}): {$name}");
+                } elseif (str_contains($catLow, 'gaji')) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6001', 'Biaya Gaji Staf Bank (Sementara)', $kre, "Bank ({$sName}): {$name}");
+                } elseif (str_contains($catLow, 'thr')) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6007', 'Biaya Tabungan THR 2027 (Sementara)', $kre, "Bank ({$sName}): {$name}");
+                } elseif (str_contains($ketLow, 'listrik')) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6004', 'Biaya Listrik Bank (Sementara)', $kre, "Bank ({$sName}): {$name}");
+                } elseif ($cat === 'BANK' || str_starts_with($ketLow, 'biaya adm') || str_starts_with($ketLow, 'pajak bunga')) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6005', 'Biaya Administrasi Bank (Sementara)', $kre, "Bank ({$sName}): {$name}");
+                } elseif (str_contains($catLow, 'biaya')) {
+                    $this->addAggregated($aggregated, 'dkk', 'DKK', $targetPeriod, 'pnl', 'opex', '6005', 'Biaya Operasional Bank (Sementara)', $kre, "Bank ({$sName}): {$name}");
+                }
+            });
+        };
+
+        $isXlsx = $this->isZipXlsx($path);
+        $fallbackSs = null;
+        if (! $isXlsx) {
+            $reader = IOFactory::createReaderForFile($path);
+            $reader->setReadDataOnly(true);
+            if (! empty($activeTargets) && method_exists($reader, 'setLoadSheetsOnly')) {
+                $reader->setLoadSheetsOnly($activeTargets);
+            }
+            $fallbackSs = $reader->load($path);
+        }
+
+        foreach ($activeTargets as $sName) {
+            if ($isXlsx) {
+                $handleSheetRows($sName, function (callable $rowCb) use ($path, $sName): void {
+                    $this->streamXlsxSheet($path, function (array $row, int $rn) use ($rowCb): bool {
+                        $rowCb($row, $rn);
+
+                        return true;
+                    }, $sName);
+                });
+            } elseif ($fallbackSs && ($ws = $fallbackSs->getSheetByName($sName))) {
+                $handleSheetRows($sName, function (callable $rowCb) use ($ws): void {
+                    $maxR = $ws->getHighestDataRow();
+                    for ($r = 1; $r <= $maxR; $r++) {
+                        $rowArr = [];
+                        for ($c = 1; $c <= 8; $c++) {
+                            $col = Coordinate::stringFromColumnIndex($c);
+                            $rowArr[$c - 1] = $this->readSheetCellFast($ws, $col.$r);
+                        }
+                        $rowCb($rowArr, $r);
+                    }
+                });
+            }
+        }
+
+        return [
+            'summary' => "{$name}: {$txCount} transaksi biaya/pendapatan bank terproses",
+            'prior_debt_skipped' => $priorDebtSkipped,
+        ];
+    }
+
+    protected function readSheetCellFast(Worksheet $ws, string $coord): mixed
+    {
+        $cell = $ws->getCell($coord);
+        $raw = $cell->getValue();
+        if (is_string($raw) && str_starts_with(trim($raw), '=')) {
+            $cached = $cell->getOldCalculatedValue();
+
+            return $cached ?? $raw;
+        }
+
+        return $raw;
     }
 
     /**
@@ -1918,11 +2879,80 @@ class TempImportService
     }
 
     /**
+     * Cari sheet yang memuat tabel DBE atau BKUBTU MJS (termasuk jika sheet ke-1 adalah PIVOT/REKAP).
+     *
+     * @return array{sheetName: ?string, headers: array<int, string>}
+     */
+    protected function resolveAquaSheetAndHeaders(string $filePath): array
+    {
+        $firstHeaders = $this->readFirstRowHeaders($filePath);
+        $isAquaHeader = function (array $headers): bool {
+            $joined = implode('|', array_map(fn (string $h): string => strtoupper(trim($h)), $headers));
+
+            return ((str_contains($joined, 'ID DO') || str_contains($joined, 'ID_DO')) && str_contains($joined, 'DPP'))
+                || str_contains($joined, 'SZDOCSTATUS')
+                || str_contains($joined, 'NAMA_TRANSAKSI');
+        };
+
+        if ($isAquaHeader($firstHeaders)) {
+            return ['sheetName' => null, 'headers' => $firstHeaders];
+        }
+
+        $sheetNames = $this->listWorksheetNamesFast($filePath);
+        foreach ($sheetNames as $idx => $sheetName) {
+            if ($idx === 0) {
+                continue;
+            }
+            $candidateHeaders = $this->readFirstRowHeaders($filePath, $sheetName);
+            if ($isAquaHeader($candidateHeaders)) {
+                return ['sheetName' => $sheetName, 'headers' => $candidateHeaders];
+            }
+        }
+
+        return ['sheetName' => null, 'headers' => $firstHeaders];
+    }
+
+    /**
+     * Daftar nama worksheet tanpa memuat isi sel (ringan untuk XLSX besar).
+     *
+     * @return array<int, string>
+     */
+    protected function listWorksheetNamesFast(string $filePath): array
+    {
+        if ($this->isZipXlsx($filePath)) {
+            $zip = new ZipArchive;
+            if ($zip->open($filePath) === true) {
+                try {
+                    $wbXml = $zip->getFromName('xl/workbook.xml');
+                    if ($wbXml !== false) {
+                        $wb = @simplexml_load_string($wbXml);
+                        if ($wb !== false && isset($wb->sheets->sheet)) {
+                            $names = [];
+                            foreach ($wb->sheets->sheet as $sNode) {
+                                $names[] = (string) $sNode['name'];
+                            }
+
+                            return $names;
+                        }
+                    }
+                } finally {
+                    $zip->close();
+                }
+            }
+        }
+
+        $reader = IOFactory::createReaderForFile($filePath);
+        $reader->setReadDataOnly(true);
+
+        return $reader->listWorksheetNames($filePath);
+    }
+
+    /**
      * Baca baris header pertama dari file XLSX secara ringan (streaming) atau XLS via PhpSpreadsheet.
      *
      * @return array<int, string>
      */
-    protected function readFirstRowHeaders(string $filePath): array
+    protected function readFirstRowHeaders(string $filePath, ?string $targetSheetName = null): array
     {
         $headers = [];
         if ($this->isZipXlsx($filePath)) {
@@ -1936,7 +2966,7 @@ class TempImportService
                 }
 
                 return true;
-            });
+            }, $targetSheetName);
 
             return $headers;
         }
@@ -1944,8 +2974,9 @@ class TempImportService
         $reader = IOFactory::createReaderForFile($filePath);
         $reader->setReadDataOnly(true);
         $sheets = $reader->listWorksheetNames($filePath);
-        if (! empty($sheets)) {
-            $reader->setLoadSheetsOnly([$sheets[0]]);
+        $sheetToLoad = $targetSheetName ?? ($sheets[0] ?? null);
+        if ($sheetToLoad !== null) {
+            $reader->setLoadSheetsOnly([$sheetToLoad]);
         }
         $ws = $reader->load($filePath)->getSheet(0);
         $maxCol = Coordinate::columnIndexFromString($ws->getHighestDataColumn(1));
@@ -1961,7 +2992,7 @@ class TempImportService
      *
      * @param  callable(array<int, mixed>): void  $callback
      */
-    protected function iterateFileRows(string $filePath, callable $callback): void
+    protected function iterateFileRows(string $filePath, callable $callback, ?string $targetSheetName = null): void
     {
         if ($this->isZipXlsx($filePath)) {
             $this->streamXlsxSheet($filePath, function (array $row, int $rowNumber) use ($callback): bool {
@@ -1970,7 +3001,7 @@ class TempImportService
                 }
 
                 return true;
-            });
+            }, $targetSheetName);
 
             return;
         }
@@ -1978,8 +3009,9 @@ class TempImportService
         $reader = IOFactory::createReaderForFile($filePath);
         $reader->setReadDataOnly(true);
         $sheets = $reader->listWorksheetNames($filePath);
-        if (! empty($sheets)) {
-            $reader->setLoadSheetsOnly([$sheets[0]]);
+        $sheetToLoad = $targetSheetName ?? ($sheets[0] ?? null);
+        if ($sheetToLoad !== null) {
+            $reader->setLoadSheetsOnly([$sheetToLoad]);
         }
         $ws = $reader->load($filePath)->getSheet(0);
         $maxRow = $ws->getHighestDataRow();
@@ -2089,7 +3121,7 @@ class TempImportService
      *
      * @param  callable(array<int, mixed>, int): bool  $onRow  Return false untuk berhenti lebih awal.
      */
-    protected function streamXlsxSheet(string $filePath, callable $onRow): void
+    protected function streamXlsxSheet(string $filePath, callable $onRow, ?string $targetSheetName = null): void
     {
         $zip = new ZipArchive;
         if ($zip->open($filePath) !== true) {
@@ -2098,7 +3130,7 @@ class TempImportService
 
         try {
             $sharedStrings = $this->readXlsxSharedStrings($zip);
-            $sheetEntry = $this->resolveFirstWorksheetEntry($zip);
+            $sheetEntry = $this->resolveFirstWorksheetEntry($zip, $targetSheetName);
 
             $stream = $zip->getStream($sheetEntry);
             if ($stream === false) {
@@ -2284,10 +3316,37 @@ class TempImportService
     }
 
     /**
-     * Cari path XML worksheet pertama di dalam file XLSX.
+     * Cari path XML worksheet di dalam file XLSX (pertama secara default, atau berdasarkan nama sheet).
      */
-    protected function resolveFirstWorksheetEntry(ZipArchive $zip): string
+    protected function resolveFirstWorksheetEntry(ZipArchive $zip, ?string $targetSheetName = null): string
     {
+        if ($targetSheetName !== null) {
+            $wbXml = $zip->getFromName('xl/workbook.xml');
+            $relsXml = $zip->getFromName('xl/_rels/workbook.xml.rels');
+            if ($wbXml !== false && $relsXml !== false) {
+                $relMap = [];
+                $rels = @simplexml_load_string($relsXml);
+                if ($rels !== false) {
+                    foreach ($rels->Relationship as $rel) {
+                        $relMap[(string) $rel['Id']] = ltrim((string) $rel['Target'], '/');
+                    }
+                }
+                $wb = @simplexml_load_string($wbXml);
+                if ($wb !== false && isset($wb->sheets->sheet)) {
+                    $rNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+                    foreach ($wb->sheets->sheet as $sNode) {
+                        if (strcasecmp(trim((string) $sNode['name']), trim($targetSheetName)) === 0) {
+                            $rId = (string) $sNode->attributes($rNs)['id'];
+                            $target = $relMap[$rId] ?? '';
+                            if ($target !== '') {
+                                return str_starts_with($target, 'xl/') ? $target : 'xl/'.$target;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if ($zip->locateName('xl/worksheets/sheet1.xml') !== false) {
             return 'xl/worksheets/sheet1.xml';
         }

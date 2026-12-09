@@ -542,13 +542,13 @@ const TEMP_MODE_HINTS = {
     },
     fmcg: {
         multi: true,
-        headline: 'Pilih 1 atau banyak file Data Extract / UID Extract Unilever (.xlsx)',
-        hint: 'Contoh: gabung beberapa file depo UID Extract Secondary Sale sekaligus (Banyumas, RDK, Pekalongan, PML, Purwokerto, Purworejo, Weleri)'
+        headline: 'Pilih file UID Extract dan/atau LAPORAN BIAYA MJP Unilever (.xlsx)',
+        hint: 'Contoh: gabung 7 file UID Extract per depo dan/atau file LAPORAN BIAYA NOV MJP.xlsx sekaligus (PML, RDK, BMG, PWT, WLR, PWJ, PKL, KBM)'
     },
     dkk: {
         multi: true,
-        headline: 'Pilih Kas Kasir DKK.xlsx dan opsional Kas Besar DKK.xlsx',
-        hint: 'Omset diambil dari Kas Kasir (tanpa dobel Kas Besar); Kas Besar hanya untuk biaya non-setoran'
+        headline: 'Pilih file Café DKK (Kas Kasir, Kas Besar, Belanja Daily, Gudang Besar, Bank, Audit)',
+        hint: 'Bisa unggah semua file folder Mba Siska DKK sekaligus — otomatis hitung Omset, HPP, Biaya, & cegah dobel hutang bulan lalu'
     },
     mohala: {
         multi: true,
