@@ -274,13 +274,33 @@ class TempImportService
             }
 
             // Hapus data sementara (running / excel_temp) sebelumnya pada cakupan unit-entitas-periode-tipe-kategori yang sama agar upload parsial (mis. BKU tanpa DBE) tidak menghapus kategori lain
+            $fmcgDepoRevenuePeriods = [];
             foreach ($scopes as $scope) {
                 GlobalFinancialRecord::query()
                     ->where('business_unit_code', $scope['business_unit_code'])
                     ->where('entity_code', $scope['entity_code'])
-                    ->where('period', $scope['period'])
+                    ->whereDate('period', $scope['period'])
                     ->where('report_type', $scope['report_type'])
                     ->where('category', $scope['category'])
+                    ->where(function ($q): void {
+                        $q->where('source_type', 'excel_temp')
+                            ->orWhere('status', 'running');
+                    })
+                    ->delete();
+
+                if ($scope['business_unit_code'] === 'fmcg' && $scope['report_type'] === 'pnl' && $scope['category'] === 'revenue' && $scope['entity_code'] !== 'MJP') {
+                    $fmcgDepoRevenuePeriods[$scope['period']] = true;
+                }
+            }
+
+            // Bersihkan placeholder omset gabungan 'MJP' (Sementara) ketika omset Unilever sudah masuk terpecah per depo agar Semua Cabang tidak ganda
+            foreach (array_keys($fmcgDepoRevenuePeriods) as $cleanupPeriod) {
+                GlobalFinancialRecord::query()
+                    ->where('business_unit_code', 'fmcg')
+                    ->where('entity_code', 'MJP')
+                    ->whereDate('period', $cleanupPeriod)
+                    ->where('report_type', 'pnl')
+                    ->where('category', 'revenue')
                     ->where(function ($q): void {
                         $q->where('source_type', 'excel_temp')
                             ->orWhere('status', 'running');
@@ -806,6 +826,8 @@ class TempImportService
             $path = $file['path'];
             $name = $file['name'];
             $periodTotals = [];
+            $entitiesFound = [];
+            $entityCache = [];
             $stats = ['sales_rows' => 0, 'return_rows' => 0, 'total_tax' => 0.0];
             $colMap = null;
 
@@ -813,10 +835,13 @@ class TempImportService
                 &$colMap,
                 &$periodTotals,
                 &$periodsFound,
+                &$entitiesFound,
+                &$entityCache,
                 &$stats,
                 &$datePeriodCache,
                 $targetPeriod,
-                $filterTargetPeriod
+                $filterTargetPeriod,
+                $name
             ): void {
                 if ($colMap === null) {
                     return;
@@ -854,6 +879,16 @@ class TempImportService
                     return;
                 }
 
+                $cDistId = $colMap['dist_id'];
+                $cDistName = $colMap['dist_name'];
+                $rawDistId = $cDistId !== null ? trim((string) ($row[$cDistId] ?? '')) : '';
+                $rawDistName = $cDistName !== null ? trim((string) ($row[$cDistName] ?? '')) : '';
+                $cacheKey = "{$rawDistId}|{$rawDistName}";
+                if (! isset($entityCache[$cacheKey])) {
+                    $entityCache[$cacheKey] = $this->resolveFmcgExtractEntityCode($rawDistId, $rawDistName, $name);
+                }
+                $rowEntity = $entityCache[$cacheKey];
+
                 $cBilling = $colMap['billing'];
                 $cDisc = $colMap['disc'];
                 $cTax = $colMap['tax'];
@@ -864,21 +899,22 @@ class TempImportService
                 $tax = $cTax !== null ? $this->cleanNumeric($row[$cTax] ?? 0) : 0.0;
 
                 $periodsFound[$rowPeriod] = true;
-                if (! isset($periodTotals[$rowPeriod])) {
-                    $periodTotals[$rowPeriod] = ['sales' => 0.0, 'return' => 0.0, 'disc' => 0.0];
+                $entitiesFound[$rowEntity] = true;
+                if (! isset($periodTotals[$rowEntity][$rowPeriod])) {
+                    $periodTotals[$rowEntity][$rowPeriod] = ['sales' => 0.0, 'return' => 0.0, 'disc' => 0.0];
                 }
 
                 $isReturn = str_contains($billing, 'RETURN');
                 if ($isReturn) {
                     $stats['return_rows']++;
-                    $periodTotals[$rowPeriod]['return'] += ($gsv < 0 ? $gsv : -$gsv);
+                    $periodTotals[$rowEntity][$rowPeriod]['return'] += ($gsv < 0 ? $gsv : -$gsv);
                 } else {
                     $stats['sales_rows']++;
-                    $periodTotals[$rowPeriod]['sales'] += $gsv;
+                    $periodTotals[$rowEntity][$rowPeriod]['sales'] += $gsv;
                 }
 
                 if (abs($disc) >= 0.01) {
-                    $periodTotals[$rowPeriod]['disc'] += ($isReturn ? abs($disc) : -abs($disc));
+                    $periodTotals[$rowEntity][$rowPeriod]['disc'] += ($isReturn ? abs($disc) : -abs($disc));
                 }
 
                 $stats['total_tax'] += $tax;
@@ -895,6 +931,8 @@ class TempImportService
                 $colIdx = array_flip($upperHeaders);
 
                 return [
+                    'dist_id' => $colIdx['DISTID'] ?? null,
+                    'dist_name' => $colIdx['DISTNAME'] ?? null,
                     'billing' => $colIdx['BILLING TYPE'] ?? null,
                     'date' => $colIdx['INVDATE'] ?? null,
                     'gsv' => $colIdx['GSV'] ?? null,
@@ -958,20 +996,23 @@ class TempImportService
 
             $hasExtractFiles = true;
 
-            foreach ($periodTotals as $rowPeriod => $totals) {
-                if (abs($totals['sales']) >= 0.01) {
-                    $this->addAggregated($aggregated, 'fmcg', 'MJP', $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan Unilever (GSV Sementara)', $totals['sales'], "Data Extract: {$name}");
-                }
-                if (abs($totals['return']) >= 0.01) {
-                    $this->addAggregated($aggregated, 'fmcg', 'MJP', $rowPeriod, 'pnl', 'revenue', '4000-01-002', 'Retur Penjualan Unilever (Sementara)', $totals['return'], "Data Extract: {$name}");
-                }
-                if (abs($totals['disc']) >= 0.01) {
-                    $this->addAggregated($aggregated, 'fmcg', 'MJP', $rowPeriod, 'pnl', 'revenue', '4000-01-003', 'Potongan Penjualan Unilever (Sementara)', $totals['disc'], "Data Extract: {$name}");
+            foreach ($periodTotals as $rowEntity => $entityPeriods) {
+                foreach ($entityPeriods as $rowPeriod => $totals) {
+                    if (abs($totals['sales']) >= 0.01) {
+                        $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan Unilever (GSV Sementara)', $totals['sales'], "Data Extract: {$name}");
+                    }
+                    if (abs($totals['return']) >= 0.01) {
+                        $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-002', 'Retur Penjualan Unilever (Sementara)', $totals['return'], "Data Extract: {$name}");
+                    }
+                    if (abs($totals['disc']) >= 0.01) {
+                        $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-003', 'Potongan Penjualan Unilever (Sementara)', $totals['disc'], "Data Extract: {$name}");
+                    }
                 }
             }
 
+            $entityListLabel = ! empty($entitiesFound) ? implode(', ', array_keys($entitiesFound)) : 'MJP';
             $totalTaxAll += $stats['total_tax'];
-            $filesSummary[] = "{$name}: {$stats['sales_rows']} baris penjualan normal, {$stats['return_rows']} baris retur (Entitas MJP).";
+            $filesSummary[] = "{$name}: {$stats['sales_rows']} baris penjualan normal, {$stats['return_rows']} baris retur (Entitas {$entityListLabel}).";
         }
 
         if (empty($aggregated) && ! empty($costWarnings)) {
@@ -980,10 +1021,10 @@ class TempImportService
 
         $info = [];
         if ($hasExtractFiles) {
-            $info[] = 'Omset dihitung dari GSV & Discount (sebelum Tax). Total PPN pada gabungan file ini sebesar Rp '.number_format($totalTaxAll, 0, ',', '.').' tidak masuk ke P&L.';
+            $info[] = 'Omset dihitung dari GSV & Discount (sebelum Tax) dan otomatis dipetakan ke masing-masing kode depo (BMG, RDK, PKL, PML_GT, PWT, PWJ, WLR, KBM). Total PPN pada gabungan file ini sebesar Rp '.number_format($totalTaxAll, 0, ',', '.').' tidak masuk ke P&L.';
         }
         if ($hasCostFiles) {
-            $info[] = 'Laporan Biaya MJP dibaca per depo (PML_GT, RDK, BMG, PWT, WLR, PWJ, PKL, KBM). Blok Rekap dilewati agar tidak ganda dan omset UID Extract MJP tetap aman.';
+            $info[] = 'Laporan Biaya MJP dibaca per depo (PML_GT, RDK, BMG, PWT, WLR, PWJ, PKL, KBM). Blok Rekap dilewati agar tidak ganda dan omset tiap depo tetap aman.';
         }
 
         $warnings = $costWarnings;
@@ -1211,6 +1252,48 @@ class TempImportService
         }
 
         return null;
+    }
+
+    /**
+     * Pemetaan baris UID / Data Extract Unilever ke kode depo Global FA.
+     */
+    protected function resolveFmcgExtractEntityCode(string $distId, string $distName, string $filename): string
+    {
+        static $distIdMap = [
+            '15342449' => 'BMG',
+            '15238859' => 'RDK',
+            '18053740' => 'PKL',
+            '15094890' => 'PML_GT',
+            '15334658' => 'PWT',
+            '18025552' => 'PWJ',
+            '15567582' => 'WLR',
+            '18046674' => 'KBM',
+        ];
+
+        $cleanDistId = trim($distId);
+        if ($cleanDistId !== '' && isset($distIdMap[$cleanDistId])) {
+            return $distIdMap[$cleanDistId];
+        }
+
+        $upperName = strtoupper($distName);
+        if (str_contains($upperName, 'RANDUDONGK')) {
+            return 'RDK';
+        }
+        if (str_contains($upperName, 'PERKASA IC') || str_contains($upperName, 'WALL')) {
+            return 'KBM';
+        }
+
+        $fromDistName = $this->resolveFmcgCostEntityCode($upperName);
+        if ($fromDistName !== null) {
+            return $fromDistName;
+        }
+
+        $upperFile = strtoupper($filename);
+        if (str_contains($upperFile, 'WALL') || str_contains($upperFile, 'ICE CREAM')) {
+            return 'KBM';
+        }
+
+        return $this->resolveFmcgCostEntityCode($upperFile) ?? 'MJP';
     }
 
     /**

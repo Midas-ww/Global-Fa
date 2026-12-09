@@ -1048,34 +1048,56 @@ class TempImportTest extends TestCase
         $uidPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
             $ws = $ss->getActiveSheet();
             $ws->fromArray(['DISTID;INVNUMBER;BILLING TYPE;INVDATE;GSV;DISCOUNT;TAX'], null, 'A1');
-            $ws->fromArray(['D1;INV01;SALES INVOICE;2026-11-10;500000000;10000000;53900000'], null, 'A2');
+            $ws->fromArray(['15342449;INV01;SALES INVOICE;2026-11-10;500000000;10000000;53900000'], null, 'A2');
         }, 'UID Extract NOV BANYUMAS.xlsx');
 
-        // 1. Gabungan UID Extract + LAPORAN BIAYA -> Revenue 490jt (MJP), OPEX 1.088jt across 8 depos (tanpa double-count Rekap)
+        $wallsPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['DistID', 'DistName', 'INVNumber', 'Billing Type', 'INVDate', 'GSV', 'Discount', 'Tax'], null, 'A1');
+            $ws->fromArray([18046674, 'MEKAR JAYA PERKASA IC', 'INV02', 'Cashmemo Normal', 46336, 250000000, 0, 27500000], null, 'A2');
+        }, "Data Extract Nov'26.xlsx");
+
+        // Simulasikan pernah ada placeholder gabungan MJP (Sementara) di DB yang harus dibersihkan otomatis saat omset per-depo masuk
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'fmcg',
+            'entity_code' => 'MJP',
+            'period' => '2026-11-01',
+            'report_type' => 'pnl',
+            'category' => 'revenue',
+            'account_code' => '4000-01-001',
+            'account_name' => 'Penjualan Gabungan Lama (Sementara)',
+            'amount' => 999999999,
+            'status' => 'running',
+            'source_type' => 'excel_temp',
+        ]);
+
+        // 1. Gabungan UID Extract + Data Extract Wall's + LAPORAN BIAYA -> omset terpisah per depo (BMG=490jt, KBM=250jt), OPEX 1.088jt across 8 depos
         $combined = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
             'mode' => 'fmcg',
             'period' => '2026-11',
             'filter_period' => true,
             'files' => [
                 new UploadedFile($uidPath, 'UID Extract NOV BANYUMAS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($wallsPath, "Data Extract Nov'26.xlsx", 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
                 new UploadedFile($costPath, 'LAPORAN BIAYA NOV MJP.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
             ],
         ]);
 
         $combined->assertOk()->assertJsonPath('success', true);
-        $this->assertEquals(490000000.0, $combined->json('preview.summary.revenue'));
+        $this->assertEquals(740000000.0, $combined->json('preview.summary.revenue'));
         $this->assertEquals(1088000000.0, $combined->json('preview.summary.opex'));
 
         $entities = collect($combined->json('preview.records'))->pluck('entity_code')->unique()->sort()->values()->all();
-        $this->assertEquals(['BMG', 'KBM', 'MJP', 'PKL', 'PML_GT', 'PWJ', 'PWT', 'RDK', 'WLR'], $entities);
+        $this->assertEquals(['BMG', 'KBM', 'PKL', 'PML_GT', 'PWJ', 'PWT', 'RDK', 'WLR'], $entities);
 
-        // 2. Upload UID Extract lebih dulu lalu upload LAPORAN BIAYA terpisah tidak menimpa omset MJP
+        // 2. Upload UID/Data Extract lebih dulu lalu upload LAPORAN BIAYA terpisah tidak saling menimpa & membersihkan placeholder MJP
         $uidOnly = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
             'mode' => 'fmcg',
             'period' => '2026-11',
             'filter_period' => true,
             'files' => [
                 new UploadedFile($uidPath, 'UID Extract NOV BANYUMAS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($wallsPath, "Data Extract Nov'26.xlsx", 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
             ],
         ])->assertOk();
 
@@ -1102,7 +1124,9 @@ class TempImportTest extends TestCase
             'records' => $costOnly->json('preview.records'),
         ])->assertOk();
 
-        $this->assertEquals(490000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'MJP')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(0.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'MJP')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(490000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'BMG')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(250000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'KBM')->where('category', 'revenue')->sum('amount'));
         $this->assertEquals(336000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'KBM')->where('category', 'opex')->sum('amount'));
         $this->assertEquals(1088000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('category', 'opex')->sum('amount'));
     }
