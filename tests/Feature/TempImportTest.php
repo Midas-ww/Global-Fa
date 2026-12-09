@@ -1146,6 +1146,66 @@ class TempImportTest extends TestCase
         $this->assertStringContainsString('3108xx', implode(' ', $res->json('preview.warnings')));
     }
 
+    public function test_commit_preserves_other_categories_when_uploading_aqua_bku_without_dbe(): void
+    {
+        // 1. Upload DBE (revenue) lebih dulu
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'aqua',
+            'filename_label' => 'DBE NOV 2026.xlsx',
+            'mode' => 'aqua',
+            'records' => [
+                [
+                    'entity_code' => 'MJS',
+                    'period' => '2026-11-01',
+                    'report_type' => 'pnl',
+                    'category' => 'revenue',
+                    'account_code' => '4000-01-001',
+                    'account_name' => 'Penjualan AQUA (DPP Sementara)',
+                    'amount' => 51253821365.09,
+                ],
+            ],
+        ])->assertOk();
+
+        // 2. Upload BKU (opex) saja secara terpisah tidak menghapus revenue MJS yang sudah ada
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'aqua',
+            'filename_label' => '11. BKU - BTU MJS NOV 2026.xlsx',
+            'mode' => 'aqua',
+            'records' => [
+                [
+                    'entity_code' => 'MJS',
+                    'period' => '2026-11-01',
+                    'report_type' => 'pnl',
+                    'category' => 'opex',
+                    'account_code' => '821001',
+                    'account_name' => '821001 - GAJI DAN TUNJANGAN',
+                    'amount' => 3588829193,
+                ],
+            ],
+        ])->assertOk();
+
+        // 3. Upload BKU lagi mengganti opex lama (bukan dobel) dan tetap menjaga revenue
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'aqua',
+            'filename_label' => '11. BKU - BTU MJS NOV 2026 (Revisi).xlsx',
+            'mode' => 'aqua',
+            'records' => [
+                [
+                    'entity_code' => 'MJS',
+                    'period' => '2026-11-01',
+                    'report_type' => 'pnl',
+                    'category' => 'opex',
+                    'account_code' => '821001',
+                    'account_name' => '821001 - GAJI DAN TUNJANGAN',
+                    'amount' => 9589105373,
+                ],
+            ],
+        ])->assertOk();
+
+        $this->assertEquals(51253821365.09, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('entity_code', 'MJS')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(9589105373.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('entity_code', 'MJS')->where('category', 'opex')->sum('amount'));
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

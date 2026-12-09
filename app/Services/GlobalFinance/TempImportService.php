@@ -227,12 +227,13 @@ class TempImportService
                 'updated_at' => $now,
             ];
 
-            $scopeKey = "{$rowBuCode}|{$entityCode}|{$period}|{$reportType}";
+            $scopeKey = "{$rowBuCode}|{$entityCode}|{$period}|{$reportType}|{$category}";
             $scopes[$scopeKey] = [
                 'business_unit_code' => $rowBuCode,
                 'entity_code' => $entityCode,
                 'period' => $period,
                 'report_type' => $reportType,
+                'category' => $category,
             ];
             $periods[$period] = true;
             $entities[$entityCode] = true;
@@ -272,13 +273,14 @@ class TempImportService
                 }
             }
 
-            // Hapus data sementara (running / excel_temp) sebelumnya pada cakupan unit-entitas-periode-tipe yang sama agar idempoten
+            // Hapus data sementara (running / excel_temp) sebelumnya pada cakupan unit-entitas-periode-tipe-kategori yang sama agar upload parsial (mis. BKU tanpa DBE) tidak menghapus kategori lain
             foreach ($scopes as $scope) {
                 GlobalFinancialRecord::query()
                     ->where('business_unit_code', $scope['business_unit_code'])
                     ->where('entity_code', $scope['entity_code'])
                     ->where('period', $scope['period'])
                     ->where('report_type', $scope['report_type'])
+                    ->where('category', $scope['category'])
                     ->where(function ($q): void {
                         $q->where('source_type', 'excel_temp')
                             ->orWhere('status', 'running');
@@ -764,10 +766,10 @@ class TempImportService
         }
 
         if (! $hasBku) {
-            $warnings[] = 'File BKUBTU MJS tidak ikut diunggah — hanya Omset (DBE) yang masuk, Biaya Operasional belum terisi.';
+            $warnings[] = 'File BKUBTU MJS tidak ikut diunggah pada batch ini — hanya Omset (DBE) yang diperbarui (Biaya Operasional yang sudah tersimpan tetap aman).';
         }
         if (! $hasDbe) {
-            $warnings[] = 'File DBE tidak ikut diunggah — hanya Biaya Operasional (BKUBTU) yang masuk, Omset belum terisi.';
+            $warnings[] = 'File DBE tidak ikut diunggah pada batch ini — hanya Biaya Operasional (BKUBTU) yang diperbarui (Omset DBE yang sudah tersimpan tetap aman).';
         }
         $warnings[] = 'HPP (5000-01-001) & Gaji/Penyusutan HO tidak tersedia di DBE/BKUBTU, sehingga Laba Kotor sementara masih sebelum HPP.';
 
