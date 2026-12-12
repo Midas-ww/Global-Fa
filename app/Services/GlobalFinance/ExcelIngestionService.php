@@ -517,27 +517,13 @@ class ExcelIngestionService
         }
 
         // Cek duplikasi di log ingestion
-        $logTargetCodes = match ($targetType) {
-            'mohala_sangria' => ['mohala', 'sangria', 'mohala_sangria'],
-            'ferdinand_satu_pintu' => ['fmcg', 'aqua', 'xtrans', 'abc', 'ccod', 'mjsm_ccod', 'ferdinand_satu_pintu'],
-            default => [$targetType],
-        };
-        $existingLog = GlobalIngestionLog::query()
-            ->whereIn('business_unit_code', $logTargetCodes)
-            ->where('source_type', 'excel_upload')
-            ->where('status', 'success')
-            ->where(function ($q) use ($filename, $fileHash) {
-                $q->where('filename', $filename)
-                    ->orWhere('details', 'like', '%"file_hash":"'.$fileHash.'"%');
-            })
-            ->latest()
-            ->first();
-
-        $isDuplicate = (bool) $existingLog;
-        $duplicateInfo = $existingLog ? [
-            'date' => $existingLog->created_at->translatedFormat('d M Y H:i'),
-            'records_count' => $existingLog->records_count,
-            'message' => "File ini sudah pernah diimpor pada {$existingLog->created_at->translatedFormat('d M Y H:i')} ({$existingLog->records_count} baris data tersimpan).",
+        $duplicateData = self::findDuplicateUploadInfo($targetType, $filename, $fileHash);
+        $isDuplicate = $duplicateData !== null;
+        $duplicateInfo = $duplicateData ? [
+            'date' => $duplicateData['date'],
+            'records_count' => $duplicateData['records_count'],
+            'is_exact_content' => $duplicateData['is_exact_content'],
+            'message' => $duplicateData['preview_message'],
         ] : null;
 
         // Ekstrak ringkasan isi
@@ -559,6 +545,57 @@ class ExcelIngestionService
             'sheets' => $sheets,
             'summary' => $summary,
             'can_import' => $isTypeMatch,
+        ];
+    }
+
+    /**
+     * Cari riwayat upload Excel yang cocok berdasarkan nama file atau SHA-256 hash beserta pesan pembedanya.
+     *
+     * @return array{log: GlobalIngestionLog, is_exact_content: bool, date: string, records_count: int, preview_message: string, upload_error: string}|null
+     */
+    public static function findDuplicateUploadInfo(string $targetType, string $filename, string $fileHash): ?array
+    {
+        $logTargetCodes = match ($targetType) {
+            'mohala_sangria' => ['mohala', 'sangria', 'mohala_sangria'],
+            'ferdinand_satu_pintu' => ['fmcg', 'aqua', 'xtrans', 'abc', 'ccod', 'mjsm_ccod', 'ferdinand_satu_pintu'],
+            default => [$targetType],
+        };
+
+        $existingLog = GlobalIngestionLog::query()
+            ->whereIn('business_unit_code', $logTargetCodes)
+            ->where('source_type', 'excel_upload')
+            ->where('status', 'success')
+            ->where(function ($q) use ($filename, $fileHash): void {
+                $q->where('filename', $filename)
+                    ->orWhere('details', 'like', '%"file_hash":"'.$fileHash.'"%');
+            })
+            ->latest()
+            ->first();
+
+        if (! $existingLog) {
+            return null;
+        }
+
+        $details = is_string($existingLog->details) ? (json_decode($existingLog->details, true) ?: []) : [];
+        $isExactContent = ($details['file_hash'] ?? null) === $fileHash;
+        $timeStr = $existingLog->created_at->translatedFormat('d M Y H:i');
+        $count = (int) $existingLog->records_count;
+
+        if ($isExactContent) {
+            $previewMessage = "File '{$filename}' dengan isi yang persis sama sudah pernah diimpor pada {$timeStr} ({$count} baris data tersimpan).";
+            $uploadError = "Peringatan Duplikasi: File '{$filename}' dengan isi yang persis sama sudah pernah diimpor pada {$timeStr} (tercatat {$count} data). Jika Anda bermaksud mengunggah ulang data file ini, silakan centang opsi 'Timpa data yang sudah ada (Overwrite)'.";
+        } else {
+            $previewMessage = "File '{$filename}' sudah pernah diimpor pada {$timeStr} ({$count} baris data tersimpan), namun isi file ini berbeda (kemungkinan file revisi). Centang Overwrite jika ingin memperbarui.";
+            $uploadError = "Peringatan Duplikasi: File bernama '{$filename}' sudah pernah diimpor pada {$timeStr} (tercatat {$count} data), namun isi/ukuran file ini berbeda (kemungkinan file revisi). Silakan centang opsi 'Timpa data yang sudah ada (Overwrite)' untuk memperbarui data.";
+        }
+
+        return [
+            'log' => $existingLog,
+            'is_exact_content' => $isExactContent,
+            'date' => $timeStr,
+            'records_count' => $count,
+            'preview_message' => $previewMessage,
+            'upload_error' => $uploadError,
         ];
     }
 
@@ -3340,8 +3377,12 @@ class ExcelIngestionService
 
             $batchPnl = [];
             for ($r = 8; $r <= 95; $r++) {
-                $accCode = trim((string) $sPl->getCell("A{$r}")->getValue());
-                $accName = trim((string) ($sPl->getCell("F{$r}")->getValue() ?: $sPl->getCell("B{$r}")->getValue() ?: $sPl->getCell("C{$r}")->getValue()));
+                $accCode = trim((string) $this->getSafeCalculatedValue($sPl->getCell("A{$r}")));
+                $accName = trim((string) (
+                    $this->getSafeCalculatedValue($sPl->getCell("F{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("B{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("C{$r}"))
+                ));
                 if ($accCode === '' || preg_match('/^(total|subtotal|gross profit|net profit|income from operation)\b/i', trim($accName)) || preg_match('/\b(net profit|gross profit)\b/i', trim($accName))) {
                     continue;
                 }
@@ -3360,7 +3401,7 @@ class ExcelIngestionService
                 }
 
                 foreach ($mjpDepoCols as $col => $ent) {
-                    $val = (float) $sPl->getCell("{$col}{$r}")->getCalculatedValue();
+                    $val = (float) $this->getSafeCalculatedValue($sPl->getCell("{$col}{$r}"));
                     if ($val != 0) {
                         $batchPnl[] = [
                             'business_unit_code' => 'fmcg',
@@ -3428,18 +3469,18 @@ class ExcelIngestionService
             $equities = [];
 
             for ($r = 6; $r <= 16; $r++) {
-                $code = trim((string) $sBs->getCell("A{$r}")->getValue());
-                $name = trim((string) $sBs->getCell("B{$r}")->getValue());
-                $amt = (float) $sBs->getCell("D{$r}")->getCalculatedValue();
+                $code = trim((string) $this->getSafeCalculatedValue($sBs->getCell("A{$r}")));
+                $name = trim((string) $this->getSafeCalculatedValue($sBs->getCell("B{$r}")));
+                $amt = (float) $this->getSafeCalculatedValue($sBs->getCell("D{$r}"));
                 if ($name !== '') {
                     $assets[] = ['code' => $code, 'name' => $name, 'amount' => $amt, 'sub' => $code];
                 }
             }
 
             for ($r = 6; $r <= 13; $r++) {
-                $code = trim((string) $sBs->getCell("F{$r}")->getValue());
-                $name = trim((string) $sBs->getCell("G{$r}")->getValue());
-                $amt = (float) $sBs->getCell("I{$r}")->getCalculatedValue();
+                $code = trim((string) $this->getSafeCalculatedValue($sBs->getCell("F{$r}")));
+                $name = trim((string) $this->getSafeCalculatedValue($sBs->getCell("G{$r}")));
+                $amt = (float) $this->getSafeCalculatedValue($sBs->getCell("I{$r}"));
                 if ($name !== '') {
                     if ($r >= 11 || str_contains(strtoupper($name), 'MODAL') || str_contains(strtoupper($name), 'LABA') || str_contains(strtoupper($name), 'PRIVE')) {
                         $equities[] = ['code' => $code, 'name' => $name, 'amount' => $amt, 'sub' => 'equity'];
@@ -3570,8 +3611,12 @@ class ExcelIngestionService
 
             $batchPnl = [];
             for ($r = 8; $r <= 114; $r++) {
-                $accCode = trim((string) $sPl->getCell("A{$r}")->getValue());
-                $accName = trim((string) ($sPl->getCell("E{$r}")->getValue() ?: $sPl->getCell("D{$r}")->getValue() ?: $sPl->getCell("B{$r}")->getValue()));
+                $accCode = trim((string) $this->getSafeCalculatedValue($sPl->getCell("A{$r}")));
+                $accName = trim((string) (
+                    $this->getSafeCalculatedValue($sPl->getCell("E{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("D{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("B{$r}"))
+                ));
                 if ($accCode === '' || strtolower($accCode) === 'a' || str_contains(strtolower($accName), 'head office cost adjustment') || preg_match('/^(total|subtotal|gross profit|net profit|income from operation)\b/i', trim($accName)) || preg_match('/\b(net profit|gross profit)\b/i', trim($accName))) {
                     continue;
                 }
@@ -3593,7 +3638,7 @@ class ExcelIngestionService
                     continue;
                 }
 
-                $amt = (float) $sPl->getCell("AF{$r}")->getCalculatedValue();
+                $amt = (float) $this->getSafeCalculatedValue($sPl->getCell("AF{$r}"));
 
                 $batchPnl[] = [
                     'business_unit_code' => 'aqua',
@@ -3639,18 +3684,18 @@ class ExcelIngestionService
             $equities = [];
 
             for ($r = 6; $r <= 19; $r++) {
-                $code = trim((string) $sBs->getCell("C{$r}")->getValue());
-                $name = trim((string) $sBs->getCell("D{$r}")->getValue());
-                $amt = (float) $sBs->getCell("G{$r}")->getCalculatedValue();
+                $code = trim((string) $this->getSafeCalculatedValue($sBs->getCell("C{$r}")));
+                $name = trim((string) $this->getSafeCalculatedValue($sBs->getCell("D{$r}")));
+                $amt = (float) $this->getSafeCalculatedValue($sBs->getCell("G{$r}"));
                 if ($name !== '') {
                     $assets[] = ['code' => $code, 'name' => $name, 'amount' => $amt, 'sub' => $code];
                 }
             }
 
             for ($r = 6; $r <= 13; $r++) {
-                $code = trim((string) $sBs->getCell("J{$r}")->getValue());
-                $name = trim((string) $sBs->getCell("K{$r}")->getValue());
-                $amt = (float) $sBs->getCell("N{$r}")->getCalculatedValue();
+                $code = trim((string) $this->getSafeCalculatedValue($sBs->getCell("J{$r}")));
+                $name = trim((string) $this->getSafeCalculatedValue($sBs->getCell("K{$r}")));
+                $amt = (float) $this->getSafeCalculatedValue($sBs->getCell("N{$r}"));
                 if ($name !== '') {
                     if ($r >= 11 || str_contains(strtoupper($name), 'EQUITY') || str_contains(strtoupper($name), 'EARNING') || str_contains(strtoupper($name), 'INCOME') || str_contains(strtoupper($name), 'PRIVE')) {
                         $equities[] = ['code' => $code, 'name' => $name, 'amount' => $amt, 'sub' => 'equity'];
@@ -3762,7 +3807,7 @@ class ExcelIngestionService
 
         $period = $sPl ? $this->extractPeriodFromSheetOrHeader($sPl->getTitle()) : null;
         if (! $period && $sPl) {
-            $period = $this->extractPeriodFromSheetOrHeader((string) $sPl->getCell('D3')->getValue());
+            $period = $this->extractPeriodFromSheetOrHeader((string) $this->getSafeCalculatedValue($sPl->getCell('D3')));
         }
         if (! $period && $sBs) {
             $period = $this->extractPeriodFromSheetOrHeader($sBs->getTitle());
@@ -3800,12 +3845,12 @@ class ExcelIngestionService
             $highestRow = min((int) $sPl->getHighestRow(), 250);
             $batchPnl = [];
             for ($r = 7; $r <= $highestRow; $r++) {
-                $accCode = trim((string) $sPl->getCell("A{$r}")->getValue());
+                $accCode = trim((string) $this->getSafeCalculatedValue($sPl->getCell("A{$r}")));
                 $accName = trim((string) (
-                    $sPl->getCell("F{$r}")->getValue()
-                    ?: $sPl->getCell("E{$r}")->getValue()
-                    ?: $sPl->getCell("D{$r}")->getValue()
-                    ?: $sPl->getCell("C{$r}")->getValue()
+                    $this->getSafeCalculatedValue($sPl->getCell("F{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("E{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("D{$r}"))
+                    ?: $this->getSafeCalculatedValue($sPl->getCell("C{$r}"))
                 ));
 
                 if ($accCode === '' || ! preg_match('/^(4000(?:-\d+)+|5000(?:-\d+)+|6000-\d+-\d+(?:-\d+)*|8000(?:-\d+)+|9000(?:-\d+)+|91000\d)$/', $accCode)) {
@@ -3833,20 +3878,13 @@ class ExcelIngestionService
                     $amt = 0.0;
                     for ($col = $startFleetCol; $col <= $endFleetCol; $col++) {
                         $colLetter = Coordinate::stringFromColumnIndex($col);
-                        $cell = $sPl->getCell("{$colLetter}{$r}");
-                        $val = $cell->getValue();
-
-                        if (is_numeric($val)) {
-                            $amt += (float) $val;
-                        } elseif (is_string($val) && str_starts_with($val, '=')) {
-                            $calc = $cell->getCalculatedValue();
-                            if (is_numeric($calc)) {
-                                $amt += (float) $calc;
-                            }
+                        $calc = $this->getSafeCalculatedValue($sPl->getCell("{$colLetter}{$r}"));
+                        if (is_numeric($calc)) {
+                            $amt += (float) $calc;
                         }
                     }
                 } else {
-                    $amt = (float) $sPl->getCell("FM{$r}")->getCalculatedValue();
+                    $amt = (float) $this->getSafeCalculatedValue($sPl->getCell("FM{$r}"));
                 }
 
                 $batchPnl[] = [
@@ -3893,18 +3931,18 @@ class ExcelIngestionService
             $equities = [];
 
             for ($r = 7; $r <= 14; $r++) {
-                $code = trim((string) $sBs->getCell("B{$r}")->getValue());
-                $name = trim((string) $sBs->getCell("C{$r}")->getValue());
-                $amt = (float) $sBs->getCell("E{$r}")->getCalculatedValue();
+                $code = trim((string) $this->getSafeCalculatedValue($sBs->getCell("B{$r}")));
+                $name = trim((string) $this->getSafeCalculatedValue($sBs->getCell("C{$r}")));
+                $amt = (float) $this->getSafeCalculatedValue($sBs->getCell("E{$r}"));
                 if ($name !== '') {
                     $assets[] = ['code' => $code, 'name' => $name, 'amount' => $amt, 'sub' => $code];
                 }
             }
 
             for ($r = 7; $r <= 12; $r++) {
-                $code = trim((string) $sBs->getCell("H{$r}")->getValue());
-                $name = trim((string) $sBs->getCell("I{$r}")->getValue());
-                $amt = (float) $sBs->getCell("K{$r}")->getCalculatedValue();
+                $code = trim((string) $this->getSafeCalculatedValue($sBs->getCell("H{$r}")));
+                $name = trim((string) $this->getSafeCalculatedValue($sBs->getCell("I{$r}")));
+                $amt = (float) $this->getSafeCalculatedValue($sBs->getCell("K{$r}"));
                 if ($name !== '') {
                     if ($r >= 12 || str_contains(strtoupper($name), 'MODAL') || str_contains(strtoupper($name), 'EKUITAS') || str_contains(strtoupper($name), 'LABA') || str_contains(strtoupper($name), 'PRIVE')) {
                         $equities[] = ['code' => $code, 'name' => $name, 'amount' => $amt, 'sub' => 'L'];

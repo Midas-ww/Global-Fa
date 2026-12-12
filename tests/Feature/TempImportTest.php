@@ -1230,6 +1230,81 @@ class TempImportTest extends TestCase
         $this->assertEquals(9589105373.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('entity_code', 'MJS')->where('category', 'opex')->sum('amount'));
     }
 
+    public function test_temp_import_rollback_preserves_other_categories_and_newer_uploads(): void
+    {
+        // 1. Commit DBE (revenue) dan BKU v1 (opex)
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'aqua',
+            'filename_label' => 'DBE MJS NOV 2026.xlsx',
+            'mode' => 'aqua',
+            'records' => [
+                [
+                    'entity_code' => 'MJS',
+                    'period' => '2026-11-01',
+                    'report_type' => 'pnl',
+                    'category' => 'revenue',
+                    'account_code' => '400001',
+                    'account_name' => 'Penjualan AQUA (DBE DPP)',
+                    'amount' => 50000000,
+                ],
+            ],
+        ])->assertOk();
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'aqua',
+            'filename_label' => 'BKU_v1.xlsx',
+            'mode' => 'aqua',
+            'records' => [
+                [
+                    'entity_code' => 'MJS',
+                    'period' => '2026-11-01',
+                    'report_type' => 'pnl',
+                    'category' => 'opex',
+                    'account_code' => '821001',
+                    'account_name' => 'Gaji v1',
+                    'amount' => 1000000,
+                ],
+            ],
+        ])->assertOk();
+
+        // 2. Upload revisi BKU_v2.xlsx dengan nama file berbeda (menimpa opex v1)
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'aqua',
+            'filename_label' => 'BKU_v2.xlsx',
+            'mode' => 'aqua',
+            'records' => [
+                [
+                    'entity_code' => 'MJS',
+                    'period' => '2026-11-01',
+                    'report_type' => 'pnl',
+                    'category' => 'opex',
+                    'account_code' => '821001',
+                    'account_name' => 'Gaji v2',
+                    'amount' => 2500000,
+                ],
+            ],
+        ])->assertOk();
+
+        $oldBkuLog = GlobalIngestionLog::where('filename', 'BKU_v1.xlsx')->firstOrFail();
+        $newBkuLog = GlobalIngestionLog::where('filename', 'BKU_v2.xlsx')->firstOrFail();
+
+        // Hapus log BKU lama (nama file berbeda) tidak boleh menghapus BKU v2 maupun DBE revenue
+        $this->actingAs($this->superAdmin)
+            ->delete(route('finance.sync.delete-log', $oldBkuLog->id))
+            ->assertRedirect();
+
+        $this->assertEquals(50000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(2500000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('category', 'opex')->sum('amount'));
+
+        // Hapus log BKU terbaru hanya menghapus opex dan tetap menjaga DBE revenue
+        $this->actingAs($this->superAdmin)
+            ->delete(route('finance.sync.delete-log', $newBkuLog->id))
+            ->assertRedirect();
+
+        $this->assertEquals(50000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('category', 'revenue')->sum('amount'));
+        $this->assertEquals(0.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('category', 'opex')->sum('amount'));
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

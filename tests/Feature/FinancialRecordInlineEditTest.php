@@ -5,7 +5,6 @@ namespace Tests\Feature;
 use App\Models\GlobalBusinessUnit;
 use App\Models\GlobalFinancialRecord;
 use App\Models\User;
-use Database\Seeders\GlobalFinanceSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -17,10 +16,27 @@ class FinancialRecordInlineEditTest extends TestCase
     {
         parent::setUp();
 
-        $this->seed(GlobalFinanceSeeder::class);
+        $units = [
+            ['code' => 'aqua', 'name' => 'AQUA', 'data_source' => 'excel', 'sort_order' => 1],
+            ['code' => 'fmcg', 'name' => 'Unilever', 'data_source' => 'excel', 'sort_order' => 2],
+            ['code' => 'xtrans', 'name' => 'Xtrans', 'data_source' => 'excel', 'sort_order' => 3],
+            ['code' => 'spbu', 'name' => 'SPBU', 'data_source' => 'database', 'sort_order' => 4],
+            ['code' => 'iqos', 'name' => 'IQOS', 'data_source' => 'database', 'sort_order' => 5],
+            ['code' => 'kandang', 'name' => 'Kandang', 'data_source' => 'excel', 'sort_order' => 6],
+            ['code' => 'onbold', 'name' => 'On Bold', 'data_source' => 'database', 'sort_order' => 7],
+            ['code' => 'sangria', 'name' => 'Sangria', 'data_source' => 'excel', 'sort_order' => 8],
+            ['code' => 'mohala', 'name' => 'Mohala', 'data_source' => 'excel', 'sort_order' => 9],
+            ['code' => 'ccod', 'name' => 'CCOD', 'data_source' => 'excel', 'sort_order' => 10],
+            ['code' => 'abc', 'name' => 'ABC', 'data_source' => 'excel', 'sort_order' => 11],
+            ['code' => 'dkk', 'name' => 'Café DKK', 'data_source' => 'excel', 'sort_order' => 13],
+        ];
+
+        foreach ($units as $unit) {
+            GlobalBusinessUnit::updateOrCreate(['code' => $unit['code']], $unit);
+        }
     }
 
-    public function test_business_units_order_places_aqua_first_and_ccod_abc_at_end(): void
+    public function test_business_units_order_places_aqua_first_and_ccod_abc_dkk_at_end(): void
     {
         $units = GlobalBusinessUnit::orderBy('sort_order')->pluck('code')->toArray();
 
@@ -28,8 +44,9 @@ class FinancialRecordInlineEditTest extends TestCase
         $this->assertEquals('fmcg', $units[1], 'Unilever (fmcg) must be in 2nd position');
 
         $total = count($units);
-        $this->assertEquals('ccod', $units[$total - 2], 'CCOD must be in second-to-last position');
-        $this->assertEquals('abc', $units[$total - 1], 'ABC must be in last position');
+        $this->assertEquals('ccod', $units[$total - 3], 'CCOD must be placed before ABC');
+        $this->assertEquals('abc', $units[$total - 2], 'ABC must be placed before DKK');
+        $this->assertEquals('dkk', $units[$total - 1], 'DKK must be in last position');
     }
 
     public function test_authorized_user_can_edit_imported_excel_record(): void

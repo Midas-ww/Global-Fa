@@ -851,4 +851,43 @@ class UnifiedExcelIngestionTest extends TestCase
         $this->assertEqualsWithDelta(6612779221.93, $octAsset, 0.05);
         $this->assertEqualsWithDelta(6612779222.27, ($octLiab + $octEq), 0.05);
     }
+
+    public function test_mjx_monthly_balance_sheet_uses_cached_formula_labels_for_external_links(): void
+    {
+        $spreadsheet = new Spreadsheet;
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->setTitle('BS Oct 26 MJX');
+
+        $sheet->getCell('B7')->setValue("='[3]BS Det.'!A7")->setCalculatedValue('A.1');
+        $sheet->getCell('C7')->setValue("='[3]BS Det.'!B7")->setCalculatedValue('Kas Kecil dan Kas Besar');
+        $sheet->setCellValue('E7', 366177);
+
+        $sheet->setCellValue('H7', 'H');
+        $sheet->setCellValue('I7', 'Hutang Dagang');
+        $sheet->setCellValue('K7', 366177);
+
+        $service = new ExcelIngestionService;
+        $result = $service->ingestMjxMonthlySheets($spreadsheet, 'PL & BS Oct 26 MJP,MJX,dan MJS (Revisi).xlsx', true);
+
+        $this->assertSame('2026-10-01', $result['period']);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-10-01',
+            'report_type' => 'balance_sheet',
+            'category' => 'asset',
+            'account_code' => 'A.1',
+            'account_name' => 'Kas Kecil dan Kas Besar',
+            'amount' => 366177,
+        ]);
+
+        $rawFormulaRows = GlobalFinancialRecord::where('business_unit_code', 'xtrans')
+            ->where('period', '2026-10-01')
+            ->where(function ($q): void {
+                $q->where('account_code', 'like', '=%')
+                    ->orWhere('account_name', 'like', '=%');
+            })
+            ->count();
+        $this->assertSame(0, $rawFormulaRows);
+    }
 }

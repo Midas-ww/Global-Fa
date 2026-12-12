@@ -327,6 +327,8 @@ class TempImportService
                         'type' => 'temp_import_running',
                         'periods' => array_values(array_unique(array_column($buRows, 'period'))),
                         'entities' => array_values(array_unique(array_column($buRows, 'entity_code'))),
+                        'categories' => array_values(array_unique(array_column($buRows, 'category'))),
+                        'report_types' => array_values(array_unique(array_column($buRows, 'report_type'))),
                     ], $meta)),
                 ]);
             }
@@ -375,7 +377,7 @@ class TempImportService
             $exists = GlobalFinancialRecord::query()
                 ->where('business_unit_code', $rowBuCode)
                 ->where('entity_code', $entityCode)
-                ->where('period', $period)
+                ->whereDate('period', $period)
                 ->where('report_type', $reportType)
                 ->where('status', 'final')
                 ->whereIn('source_type', ['excel_upload', 'database_sync', 'api'])

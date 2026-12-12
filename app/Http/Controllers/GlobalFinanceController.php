@@ -538,26 +538,9 @@ class GlobalFinanceController extends Controller
 
         // 1. Deteksi apakah file Excel ini sudah pernah diimpor sebelumnya
         if (! $overwrite) {
-            $logTargetCodes = match ($type) {
-                'mohala_sangria' => ['mohala', 'sangria', 'mohala_sangria'],
-                'ferdinand_satu_pintu' => ['fmcg', 'aqua', 'xtrans', 'abc', 'ccod', 'mjsm_ccod', 'ferdinand_satu_pintu'],
-                default => [$type],
-            };
-            $existingLog = GlobalIngestionLog::query()
-                ->whereIn('business_unit_code', $logTargetCodes)
-                ->where('source_type', 'excel_upload')
-                ->where('status', 'success')
-                ->where(function ($q) use ($filename, $fileHash) {
-                    $q->where('filename', $filename)
-                        ->orWhere('details', 'like', '%"file_hash":"'.$fileHash.'"%');
-                })
-                ->latest()
-                ->first();
-
-            if ($existingLog) {
-                $timeStr = $existingLog->created_at->translatedFormat('d M Y H:i');
-
-                return back()->with('error', "Peringatan Duplikasi: File '{$filename}' sudah pernah diimpor pada {$timeStr} (tercatat {$existingLog->records_count} data). Jika Anda bermaksud memperbarui atau mengunggah ulang data file ini, silakan centang opsi 'Timpa data yang sudah ada (Overwrite)'.");
+            $duplicate = ExcelIngestionService::findDuplicateUploadInfo($type, $filename, $fileHash);
+            if ($duplicate) {
+                return back()->with('error', $duplicate['upload_error']);
             }
         }
 
@@ -761,13 +744,16 @@ class GlobalFinanceController extends Controller
         $deletedIds = $logs->pluck('id')->all();
         DB::transaction(function () use ($logs, $deletedIds, &$totalDeletedRecords) {
             foreach ($logs as $log) {
-                $hasOtherActiveLog = GlobalIngestionLog::whereNotIn('id', $deletedIds)
-                    ->where('business_unit_code', $log->business_unit_code)
-                    ->where('filename', $log->filename)
-                    ->where('status', 'success')
-                    ->exists();
+                $hasOtherActiveLog = false;
+                if ($log->source_type !== 'excel_temp') {
+                    $hasOtherActiveLog = GlobalIngestionLog::whereNotIn('id', $deletedIds)
+                        ->where('business_unit_code', $log->business_unit_code)
+                        ->where('filename', $log->filename)
+                        ->where('status', 'success')
+                        ->exists();
+                }
 
-                $totalDeletedRecords += $this->cleanupIngestionLogRecords($log, $hasOtherActiveLog);
+                $totalDeletedRecords += $this->cleanupIngestionLogRecords($log, $hasOtherActiveLog, $deletedIds);
                 $log->delete();
             }
         });
@@ -795,13 +781,16 @@ class GlobalFinanceController extends Controller
         $deletedRecordsCount = 0;
 
         DB::transaction(function () use ($log, &$deletedRecordsCount) {
-            $hasOtherActiveLog = GlobalIngestionLog::where('id', '!=', $log->id)
-                ->where('business_unit_code', $log->business_unit_code)
-                ->where('filename', $log->filename)
-                ->where('status', 'success')
-                ->exists();
+            $hasOtherActiveLog = false;
+            if ($log->source_type !== 'excel_temp') {
+                $hasOtherActiveLog = GlobalIngestionLog::where('id', '!=', $log->id)
+                    ->where('business_unit_code', $log->business_unit_code)
+                    ->where('filename', $log->filename)
+                    ->where('status', 'success')
+                    ->exists();
+            }
 
-            $deletedRecordsCount = $this->cleanupIngestionLogRecords($log, $hasOtherActiveLog);
+            $deletedRecordsCount = $this->cleanupIngestionLogRecords($log, $hasOtherActiveLog, [$log->id]);
 
             $log->delete();
         });
@@ -815,27 +804,17 @@ class GlobalFinanceController extends Controller
 
     /**
      * Bersihkan baris GlobalFinancialRecord yang terikat pada log upload/sementara Excel.
+     *
+     * @param  array<int, int>  $excludedLogIds
      */
-    protected function cleanupIngestionLogRecords(GlobalIngestionLog $log, bool $hasOtherActiveLog): int
+    protected function cleanupIngestionLogRecords(GlobalIngestionLog $log, bool $hasOtherActiveLog, array $excludedLogIds = []): int
     {
-        if ($hasOtherActiveLog) {
-            return 0;
+        if ($log->source_type === 'excel_temp') {
+            return $this->cleanupTempImportLogRecords($log, $excludedLogIds);
         }
 
-        if ($log->source_type === 'excel_temp') {
-            $query = GlobalFinancialRecord::query()
-                ->where('business_unit_code', $log->business_unit_code)
-                ->where('source_type', 'excel_temp');
-
-            $details = is_string($log->details) ? json_decode($log->details, true) : null;
-            if (! empty($details['periods']) && is_array($details['periods'])) {
-                $query->whereIn('period', $details['periods']);
-            }
-            if (! empty($details['entities']) && is_array($details['entities'])) {
-                $query->whereIn('entity_code', $details['entities']);
-            }
-
-            return $query->delete();
+        if ($hasOtherActiveLog) {
+            return 0;
         }
 
         if ($log->source_type !== 'excel_upload') {
@@ -862,6 +841,102 @@ class GlobalFinanceController extends Controller
         }
 
         return $query->delete();
+    }
+
+    /**
+     * Bersihkan baris excel_temp milik satu log tanpa menghapus kategori lain atau upload yang lebih baru.
+     *
+     * @param  array<int, int>  $excludedLogIds
+     */
+    protected function cleanupTempImportLogRecords(GlobalIngestionLog $log, array $excludedLogIds = []): int
+    {
+        $details = is_string($log->details) ? (json_decode($log->details, true) ?: []) : [];
+        $periods = is_array($details['periods'] ?? null) ? array_values(array_filter($details['periods'])) : [];
+        $entities = is_array($details['entities'] ?? null) ? array_values(array_filter($details['entities'])) : [];
+        $categories = is_array($details['categories'] ?? null) ? array_values(array_filter($details['categories'])) : [];
+        $reportTypes = is_array($details['report_types'] ?? null) ? array_values(array_filter($details['report_types'])) : [];
+
+        $excluded = array_values(array_unique(array_merge([$log->id], $excludedLogIds)));
+        $newerLogs = GlobalIngestionLog::query()
+            ->where('business_unit_code', $log->business_unit_code)
+            ->where('source_type', 'excel_temp')
+            ->where('status', 'success')
+            ->where('id', '>', $log->id)
+            ->whereNotIn('id', $excluded)
+            ->get(['id', 'details']);
+
+        $supersededCategoriesByScope = [];
+        $supersededWholeScopes = [];
+
+        foreach ($newerLogs as $newerLog) {
+            $newerDetails = is_string($newerLog->details) ? (json_decode($newerLog->details, true) ?: []) : [];
+            $newerPeriods = is_array($newerDetails['periods'] ?? null) ? array_values(array_filter($newerDetails['periods'])) : [];
+            $newerEntities = is_array($newerDetails['entities'] ?? null) ? array_values(array_filter($newerDetails['entities'])) : [];
+            $newerCategories = is_array($newerDetails['categories'] ?? null) ? array_values(array_filter($newerDetails['categories'])) : [];
+
+            if (empty($newerPeriods) || empty($newerEntities)) {
+                return 0;
+            }
+
+            foreach ($newerPeriods as $np) {
+                foreach ($newerEntities as $ne) {
+                    $peKey = "{$np}|{$ne}";
+                    if (empty($newerCategories)) {
+                        $supersededWholeScopes[$peKey] = true;
+                    } else {
+                        foreach ($newerCategories as $nc) {
+                            $supersededCategoriesByScope[$peKey][$nc] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (empty($periods) || empty($entities)) {
+            if ($newerLogs->isNotEmpty()) {
+                return 0;
+            }
+
+            return GlobalFinancialRecord::query()
+                ->where('business_unit_code', $log->business_unit_code)
+                ->where('source_type', 'excel_temp')
+                ->when(! empty($categories), fn ($q) => $q->whereIn('category', $categories))
+                ->when(! empty($reportTypes), fn ($q) => $q->whereIn('report_type', $reportTypes))
+                ->delete();
+        }
+
+        $deletedCount = 0;
+
+        foreach ($periods as $period) {
+            foreach ($entities as $entity) {
+                $peKey = "{$period}|{$entity}";
+                if (isset($supersededWholeScopes[$peKey])) {
+                    continue;
+                }
+
+                $blockedCategories = array_keys($supersededCategoriesByScope[$peKey] ?? []);
+                $query = GlobalFinancialRecord::query()
+                    ->where('business_unit_code', $log->business_unit_code)
+                    ->where('source_type', 'excel_temp')
+                    ->whereDate('period', $period)
+                    ->where('entity_code', $entity)
+                    ->when(! empty($reportTypes), fn ($q) => $q->whereIn('report_type', $reportTypes));
+
+                if (! empty($categories)) {
+                    $targetCategories = array_values(array_diff($categories, $blockedCategories));
+                    if (empty($targetCategories)) {
+                        continue;
+                    }
+                    $query->whereIn('category', $targetCategories);
+                } elseif (! empty($blockedCategories)) {
+                    $query->whereNotIn('category', $blockedCategories);
+                }
+
+                $deletedCount += $query->delete();
+            }
+        }
+
+        return $deletedCount;
     }
 
     /**

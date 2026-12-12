@@ -7,6 +7,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -16,6 +17,10 @@ class IqosSyncTest extends TestCase
 
     public function test_iqos_sync_stores_official_debt_and_payment_debt_separately_and_receivables(): void
     {
+        Http::preventStrayRequests();
+        Config::set('services.iqos.url', '');
+        Config::set('services.iqos.token', '');
+
         Config::set('database.connections.mysql_iqos', [
             'driver' => 'sqlite',
             'database' => ':memory:',

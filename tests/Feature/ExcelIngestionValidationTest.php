@@ -234,4 +234,43 @@ class ExcelIngestionValidationTest extends TestCase
             $this->markTestSkipped('Sample file not found');
         }
     }
+
+    public function test_it_distinguishes_exact_duplicate_vs_revised_same_filename(): void
+    {
+        $user = User::firstWhere('email', 'superadmin@mjg.com') ?? User::factory()->create(['email' => 'superadmin@mjg.com', 'name' => 'Super Admin']);
+
+        GlobalBusinessUnit::firstOrCreate(['code' => 'fmcg'], [
+            'name' => 'FMCG',
+            'data_source' => 'excel',
+        ]);
+
+        $sameContentFile = UploadedFile::fake()->create('LAPORAN_REVISI.xlsx', 50);
+        $exactHash = hash_file('sha256', $sameContentFile->getRealPath());
+
+        GlobalIngestionLog::create([
+            'business_unit_code' => 'fmcg',
+            'source_type' => 'excel_upload',
+            'filename' => 'LAPORAN_REVISI.xlsx',
+            'records_count' => 10,
+            'status' => 'success',
+            'details' => json_encode(['file_hash' => $exactHash]),
+        ]);
+
+        $exactRes = $this->actingAs($user)->post(route('finance.sync.excel'), [
+            'file' => $sameContentFile,
+            'type' => 'fmcg',
+            'overwrite' => 0,
+        ]);
+        $exactRes->assertSessionHas('error');
+        $this->assertStringContainsString('isi yang persis sama', session('error'));
+
+        $revisedFile = UploadedFile::fake()->createWithContent('LAPORAN_REVISI.xlsx', 'updated-content');
+        $revisedRes = $this->actingAs($user)->post(route('finance.sync.excel'), [
+            'file' => $revisedFile,
+            'type' => 'fmcg',
+            'overwrite' => 0,
+        ]);
+        $revisedRes->assertSessionHas('error');
+        $this->assertStringContainsString('isi/ukuran file ini berbeda', session('error'));
+    }
 }
