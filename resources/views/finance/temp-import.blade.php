@@ -570,6 +570,11 @@ const TEMP_MODE_HINTS = {
         headline: 'Pilih .zip MJSM Data Master All Depo, .zip/.csv/.xlsx CCOD, atau CCOD Nov 26 Sementara (.xlsx)',
         hint: 'Mendukung arsip .zip Data Master (anti-duplikat) sekaligus file Template Universal CCOD (.xlsx)'
     },
+    xtrans: {
+        multi: true,
+        headline: 'Pilih 4 file Xtrans: OA List Galon, OA List SPS, LAP KAS BRI, & LAP KAS KECIL',
+        hint: 'Unggah ke-4 file bersamaan — otomatis cegah dobel borongan rute & transfer BRI → Kas Kecil'
+    },
     universal: {
         multi: false,
         headline: 'Pilih 1 file Template Universal Holding (.xlsx)',
@@ -606,7 +611,7 @@ function selectTempMode(mode) {
 
     document.getElementById('universalUnitWrapper').classList.toggle('hidden', mode !== 'universal');
     document.getElementById('kandangRangeWrapper').classList.toggle('hidden', mode !== 'kandang');
-    document.getElementById('filterPeriodWrapper').classList.toggle('hidden', !['aqua', 'fmcg'].includes(mode));
+    document.getElementById('filterPeriodWrapper').classList.toggle('hidden', !['aqua', 'fmcg', 'xtrans'].includes(mode));
 
     const cfg = TEMP_MODE_HINTS[mode] || TEMP_MODE_HINTS.universal;
     const fileInput = document.getElementById('tempFilesInput');

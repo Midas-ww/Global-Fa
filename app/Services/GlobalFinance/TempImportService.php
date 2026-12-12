@@ -69,7 +69,7 @@ class TempImportService
                 'subtitle' => 'KAS BESAR HO MOHALA BAKERY.xlsx (+ Mutasi Bank Mba Vio menyusul)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
-            ],
+            ],  
             'sangria' => [
                 'code' => 'sangria',
                 'business_unit_code' => 'sangria',
@@ -91,6 +91,14 @@ class TempImportService
                 'business_unit_code' => 'ccod',
                 'title' => 'CCOD / Coca-Cola (Data Master)',
                 'subtitle' => 'Upload .zip Data Master All Depo / per cabang CCOD (.zip, .csv, .xlsx) — anti-duplikat',
+                'accepts_multiple' => true,
+                'supports_date_range' => false,
+            ],
+            'xtrans' => [
+                'code' => 'xtrans',
+                'business_unit_code' => 'xtrans',
+                'title' => 'Xtrans / MJX (4 File: OA + Kas BRI + Kas Kecil)',
+                'subtitle' => 'Gabung OA List Galon, OA List SPS, LAP KAS BRI (Titie), & LAP KAS KECIL sekaligus (anti-dobel borongan & transfer kas)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -136,6 +144,7 @@ class TempImportService
             'sangria' => $this->previewMbaVioUnitFiles('sangria', 'SANGRIA', $files, $targetPeriod, $dateFrom, $dateTo),
             'abc' => $this->previewAbcMasterFiles($files, $targetPeriod),
             'ccod' => $this->previewCcodMasterFiles($files, $targetPeriod),
+            'xtrans' => $this->previewXtransFiles($files, $targetPeriod, ! empty($options['filter_period'])),
             'universal' => $this->previewUniversalTemplate(
                 $files[0],
                 (string) ($options['business_unit_code'] ?? '')
@@ -2621,6 +2630,783 @@ class TempImportService
         }
 
         return $raw;
+    }
+
+    /**
+     * Pratinjau file mentahan Xtrans / MJX:
+     * - OA List Galon & SPS (sheet 'Master Data' Omset 4000-* & HPP Borongan 5000-*)
+     * - LAP KAS BRI Titie (hanya BIAYA ARMADA, BIAYA UMUM, CLAIM, ADM, TAX — skip duplikat borongan rute & transfer KAS KECIL)
+     * - LAP KAS KECIL (hanya kolom Keluar K — skip masuk/reimburse dari BRI)
+     *
+     * @param  array<int, array{path: string, name: string}>  $files
+     * @return array<string, mixed>
+     */
+    protected function previewXtransFiles(array $files, string $targetPeriod, bool $filterPeriod = false): array
+    {
+        $bucket = [];
+        $filesSummary = [];
+        $warnings = [];
+        $info = [];
+        $seenHashes = [];
+        $duplicateFilesSkipped = 0;
+        $oaFilesCount = 0;
+        $cashFilesCount = 0;
+
+        foreach ($files as $file) {
+            $path = $file['path'];
+            $filename = $file['name'];
+            $fileHash = hash_file('sha256', $path);
+            if ($fileHash !== false && isset($seenHashes[$fileHash])) {
+                $duplicateFilesSkipped++;
+
+                continue;
+            }
+            if ($fileHash !== false) {
+                $seenHashes[$fileHash] = $filename;
+            }
+
+            $detected = $this->detectXtransWorkbookRole($path, $filename);
+
+            if ($detected['role'] === 'oa') {
+                $oaFilesCount++;
+                $parsed = $this->parseXtransMasterDataRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
+                $notes = "Rekap sementara Xtrans OA: {$filename}";
+
+                foreach ($parsed['rows'] as $item) {
+                    $mapped = $this->classifyXtransOaProduct($item['product']);
+
+                    $this->addAggregated(
+                        $bucket,
+                        'xtrans',
+                        'XTRANS',
+                        $item['period'],
+                        'pnl',
+                        'revenue',
+                        $mapped['rev_code'],
+                        $mapped['rev_name'],
+                        $item['omset'],
+                        $notes
+                    );
+
+                    $this->addAggregated(
+                        $bucket,
+                        'xtrans',
+                        'XTRANS',
+                        $item['period'],
+                        'pnl',
+                        'cogs',
+                        $mapped['cogs_code'],
+                        $mapped['cogs_name'],
+                        $item['borongan'],
+                        $notes
+                    );
+                }
+
+                $filesSummary[] = "{$filename} [OA Trip]: {$parsed['tx_count']} trip, Omset Rp "
+                    .number_format($parsed['omset_total'], 0, ',', '.')
+                    .' | Borongan Rp '.number_format($parsed['borongan_total'], 0, ',', '.');
+
+                if ($parsed['skipped_period'] > 0) {
+                    $info[] = "{$filename}: {$parsed['skipped_period']} baris di luar periode target disaring.";
+                }
+            } elseif ($detected['role'] === 'kas_bri') {
+                $cashFilesCount++;
+                $parsed = $this->parseXtransBriCashRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
+                $notes = "Rekap sementara Xtrans Kas BRI: {$filename}";
+
+                foreach ($parsed['rows'] as $item) {
+                    $mapped = $this->classifyXtransCashExpense($item['armada'], $item['rute'], $item['desc']);
+                    $this->addAggregated(
+                        $bucket,
+                        'xtrans',
+                        'XTRANS',
+                        $item['period'],
+                        'pnl',
+                        $mapped['category'],
+                        $mapped['account_code'],
+                        $mapped['account_name'],
+                        $item['amount'],
+                        $notes
+                    );
+                }
+
+                $filesSummary[] = "{$filename} [Kas BRI — {$detected['sheet']}]: {$parsed['included_count']} biaya non-borongan (Rp "
+                    .number_format($parsed['included_total'], 0, ',', '.')
+                    ."), mengecualikan {$parsed['skipped_borongan']} borongan rute & {$parsed['skipped_internal']} transfer kas kecil/internal.";
+
+                if ($parsed['skipped_period'] > 0) {
+                    $info[] = "{$filename}: {$parsed['skipped_period']} baris di luar periode target disaring.";
+                }
+            } else {
+                $cashFilesCount++;
+                $parsed = $this->parseXtransPettyCashRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
+                $notes = "Rekap sementara Xtrans Kas Kecil: {$filename}";
+
+                foreach ($parsed['rows'] as $item) {
+                    $mapped = $this->classifyXtransCashExpense($item['armada'], '', $item['desc']);
+                    $this->addAggregated(
+                        $bucket,
+                        'xtrans',
+                        'XTRANS',
+                        $item['period'],
+                        'pnl',
+                        $mapped['category'],
+                        $mapped['account_code'],
+                        $mapped['account_name'],
+                        $item['amount'],
+                        $notes
+                    );
+                }
+
+                $filesSummary[] = "{$filename} [Kas Kecil — {$detected['sheet']}]: {$parsed['included_count']} biaya harian (Rp "
+                    .number_format($parsed['included_total'], 0, ',', '.').').';
+
+                if ($parsed['skipped_period'] > 0) {
+                    $info[] = "{$filename}: {$parsed['skipped_period']} baris di luar periode target disaring.";
+                }
+            }
+        }
+
+        if ($duplicateFilesSkipped > 0) {
+            $info[] = "{$duplicateFilesSkipped} file duplikat identik dilewati agar tidak double counting.";
+        }
+
+        if (empty($bucket)) {
+            throw new \InvalidArgumentException('Tidak ada baris Omset OA atau Biaya Xtrans yang terbaca dari berkas yang diunggah.');
+        }
+
+        if ($oaFilesCount > 0 && $cashFilesCount === 0) {
+            $info[] = 'Catatan: File OA hanya memuat Omset (4000-*) & Borongan Supir (5000-*). Unggah bersama LAP KAS BRI & LAP KAS KECIL sekaligus jika ingin melengkapi Biaya Armada & Biaya Umum.';
+        } elseif ($cashFilesCount > 0 && $oaFilesCount === 0) {
+            $warnings[] = 'Perhatian: Anda mengunggah file Kas tanpa file OA List Galon/SPS. Karena kategori COGS ditimpa per upload, unggah ke-4 file Xtrans bersamaan agar HPP Borongan & Biaya Armada tergabung utuh.';
+        }
+
+        $warnings[] = 'Laporan Sementara Xtrans dari 4 file ini belum mencakup pos non-kas/tempo (Depresiasi armada & bangunan, tagihan Onderdil tempo) dan Neraca penuh — keduanya menyusul saat Closing Resmi.';
+
+        return [
+            'mode' => 'xtrans',
+            'business_unit_code' => 'xtrans',
+            'filename_label' => implode(' + ', array_map(fn (array $f): string => $f['name'], $files)),
+            'files_summary' => $filesSummary,
+            'warnings' => $warnings,
+            'info' => $info,
+            'records' => array_values($bucket),
+        ];
+    }
+
+    /**
+     * Identifikasi jenis berkas Xtrans ('oa', 'kas_bri', 'kas_kecil') beserta nama sheet utamanya.
+     *
+     * @return array{role: string, sheet: string}
+     */
+    protected function detectXtransWorkbookRole(string $filePath, string $filename): array
+    {
+        $sheetNames = $this->getWorkbookSheetNames($filePath);
+
+        foreach ($sheetNames as $sn) {
+            if (strcasecmp(trim($sn), 'Master Data') === 0 || str_contains(strtoupper($sn), 'MASTER DATA')) {
+                return ['role' => 'oa', 'sheet' => $sn];
+            }
+        }
+
+        // Prioritaskan sheet bulan utama tanpa akhiran duplikat " (2)", " (3)", dll.
+        $candidateSheets = array_values(array_filter(
+            $sheetNames,
+            fn (string $sn): bool => ! preg_match('/\(\d+\)\s*$/', trim($sn))
+        ));
+        if (empty($candidateSheets)) {
+            $candidateSheets = $sheetNames;
+        }
+
+        usort($candidateSheets, function (string $a, string $b): int {
+            $aMonth = preg_match('/^(JAN|FEB|MAR|APR|MEI|MAY|JUN|JUL|AGU|AGT|AUG|SEP|OKT|OCT|NOV|DES|DEC)\b/i', trim($a)) ? 0 : 1;
+            $bMonth = preg_match('/^(JAN|FEB|MAR|APR|MEI|MAY|JUN|JUL|AGU|AGT|AUG|SEP|OKT|OCT|NOV|DES|DEC)\b/i', trim($b)) ? 0 : 1;
+
+            return $aMonth <=> $bMonth;
+        });
+
+        foreach ($candidateSheets as $sn) {
+            $previewText = '';
+            $this->readWorkbookSheetRows($filePath, $sn, function (array $row, int $rowNum) use (&$previewText): bool {
+                $previewText .= ' '.strtoupper(implode(' ', array_map(fn (mixed $v): string => trim((string) $v), $row)));
+
+                return $rowNum < 7;
+            });
+
+            if (str_contains($previewText, 'LAPORAN KAS KECIL')
+                || (str_contains($previewText, 'KETERANGAN') && str_contains($previewText, 'ARMADA') && str_contains($previewText, 'SALDO'))
+            ) {
+                return ['role' => 'kas_kecil', 'sheet' => $sn];
+            }
+
+            if (str_contains($previewText, 'LAPORAN KAS BRI')
+                || (str_contains($previewText, 'ARMADA') && str_contains($previewText, 'RUTE') && str_contains($previewText, 'DEBET'))
+            ) {
+                return ['role' => 'kas_bri', 'sheet' => $sn];
+            }
+        }
+
+        throw new \InvalidArgumentException(
+            "File '{$filename}' tidak dikenali sebagai berkas Xtrans (OA List, LAP KAS BRI, atau LAP KAS KECIL)."
+        );
+    }
+
+    /**
+     * Daftar nama sheet workbook (.xlsx cepat / .xls fallback).
+     *
+     * @return array<int, string>
+     */
+    protected function getWorkbookSheetNames(string $filePath): array
+    {
+        if ($this->isZipXlsx($filePath)) {
+            return $this->listWorksheetNamesFast($filePath);
+        }
+
+        $reader = IOFactory::createReaderForFile($filePath);
+        $reader->setReadDataOnly(true);
+
+        return $reader->listWorksheetNames($filePath);
+    }
+
+    /**
+     * Baca baris sheet tertentu dari baris 1 ke atas secara cepat (streaming XML untuk XLSX).
+     *
+     * @param  callable(array<int, mixed>, int): (bool|void)  $onRow
+     */
+    protected function readWorkbookSheetRows(string $filePath, string $targetSheet, callable $onRow): void
+    {
+        if ($this->isZipXlsx($filePath)) {
+            $this->streamXlsxSheet($filePath, function (array $row, int $rowNum) use ($onRow): bool {
+                return $onRow($row, $rowNum) !== false;
+            }, $targetSheet);
+
+            return;
+        }
+
+        $reader = IOFactory::createReaderForFile($filePath);
+        $reader->setReadDataOnly(true);
+        $reader->setLoadSheetsOnly([$targetSheet]);
+        $ws = $reader->load($filePath)->getSheet(0);
+        $maxR = $ws->getHighestDataRow();
+        $maxC = Coordinate::columnIndexFromString($ws->getHighestDataColumn());
+
+        for ($r = 1; $r <= $maxR; $r++) {
+            $rowArr = [];
+            for ($c = 1; $c <= $maxC; $c++) {
+                $col = Coordinate::stringFromColumnIndex($c);
+                $rowArr[$c - 1] = $this->readSheetCellFast($ws, $col.$r);
+            }
+            if ($onRow($rowArr, $r) === false) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * Ekstrak baris trip dari sheet 'Master Data' workpapersheet MJX OA List secara cepat.
+     *
+     * @return array{rows: array<int, array{product: string, period: string, omset: float, borongan: float}>, tx_count: int, omset_total: float, borongan_total: float, skipped_period: int}
+     */
+    protected function parseXtransMasterDataRows(
+        string $filePath,
+        string $filename,
+        string $targetSheet,
+        string $targetPeriod,
+        bool $filterPeriod
+    ): array {
+        $colMap = null;
+        $rows = [];
+        $omsetTotal = 0.0;
+        $boronganTotal = 0.0;
+        $skippedPeriod = 0;
+
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$omsetTotal, &$boronganTotal, &$skippedPeriod, $targetPeriod, $filterPeriod): bool {
+            if ($colMap === null) {
+                $upperRow = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $hasProduct = false;
+                $hasMetric = false;
+                $detected = [];
+
+                foreach ($upperRow as $idx => $cellText) {
+                    if ($cellText === '') {
+                        continue;
+                    }
+                    if ($cellText === 'NAMA PRODUK' || str_contains($cellText, 'NAMA PRODUK') || $cellText === 'PRODUK') {
+                        $detected['product'] = (int) $idx;
+                        $hasProduct = true;
+                    } elseif ($cellText === 'TGL' || $cellText === 'TANGGAL') {
+                        $detected['date'] = (int) $idx;
+                    } elseif ($cellText === 'TOTAL' || $cellText === 'OMSET') {
+                        $detected['total'] = (int) $idx;
+                        $hasMetric = true;
+                    } elseif ($cellText === 'BORONGAN') {
+                        $detected['borongan'] = (int) $idx;
+                        $hasMetric = true;
+                    }
+                }
+
+                if ($hasProduct && $hasMetric) {
+                    $colMap = $detected;
+                }
+
+                return true;
+            }
+
+            $product = trim((string) ($row[$colMap['product']] ?? ''));
+            if ($product === '' || preg_match('/^(total|grand total|subtotal|nama produk)\b/i', $product)) {
+                return true;
+            }
+
+            $omset = isset($colMap['total']) ? $this->cleanNumeric($row[$colMap['total']] ?? 0) : 0.0;
+            $borongan = isset($colMap['borongan']) ? $this->cleanNumeric($row[$colMap['borongan']] ?? 0) : 0.0;
+            if (abs($omset) < 0.001 && abs($borongan) < 0.001) {
+                return true;
+            }
+
+            $dateRaw = isset($colMap['date']) ? ($row[$colMap['date']] ?? null) : null;
+            $parsedDate = $this->parseFlexibleDate($dateRaw);
+            $rowPeriod = $parsedDate ? $parsedDate->copy()->startOfMonth()->format('Y-m-d') : $targetPeriod;
+
+            if ($filterPeriod && $rowPeriod !== $targetPeriod) {
+                $skippedPeriod++;
+
+                return true;
+            }
+
+            $rows[] = [
+                'product' => $product,
+                'period' => $rowPeriod,
+                'omset' => $omset,
+                'borongan' => $borongan,
+            ];
+            $omsetTotal += $omset;
+            $boronganTotal += $borongan;
+
+            return true;
+        });
+
+        if ($colMap === null) {
+            throw new \InvalidArgumentException(
+                "Header kolom (Nama Produk, Total, BORONGAN) pada sheet '{$targetSheet}' file '{$filename}' tidak ditemukan."
+            );
+        }
+
+        return [
+            'rows' => $rows,
+            'tx_count' => count($rows),
+            'omset_total' => $omsetTotal,
+            'borongan_total' => $boronganTotal,
+            'skipped_period' => $skippedPeriod,
+        ];
+    }
+
+    /**
+     * Ekstrak pengeluaran non-borongan & non-transfer kas kecil dari LAP KAS BRI Xtrans.
+     *
+     * @return array{rows: array<int, array{period: string, armada: string, rute: string, desc: string, amount: float}>, included_count: int, included_total: float, skipped_borongan: int, skipped_internal: int, skipped_period: int}
+     */
+    protected function parseXtransBriCashRows(
+        string $filePath,
+        string $filename,
+        string $targetSheet,
+        string $targetPeriod,
+        bool $filterPeriod
+    ): array {
+        $colMap = null;
+        $rows = [];
+        $includedTotal = 0.0;
+        $skippedBorongan = 0;
+        $skippedInternal = 0;
+        $skippedPeriod = 0;
+
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedBorongan, &$skippedInternal, &$skippedPeriod, $targetPeriod, $filterPeriod): bool {
+            if ($colMap === null) {
+                $upperRow = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $detected = [];
+                foreach ($upperRow as $idx => $cellText) {
+                    if ($cellText === 'TANGGAL' && ! isset($detected['date'])) {
+                        $detected['date'] = (int) $idx;
+                    } elseif ($cellText === 'ARMADA') {
+                        $detected['armada'] = (int) $idx;
+                    } elseif ($cellText === 'DRIVER') {
+                        $detected['driver'] = (int) $idx;
+                    } elseif ($cellText === 'RUTE') {
+                        $detected['rute'] = (int) $idx;
+                    } elseif ($cellText === 'SJ') {
+                        $detected['sj'] = (int) $idx;
+                    } elseif ($cellText === 'TRANSAKSI' && ! isset($detected['desc'])) {
+                        $detected['desc'] = (int) $idx;
+                    } elseif ($cellText === 'DEBET') {
+                        $detected['debet'] = (int) $idx;
+                    } elseif ($cellText === 'SALDO') {
+                        $detected['saldo'] = (int) $idx;
+                    }
+                }
+
+                if (isset($detected['armada'], $detected['rute'], $detected['debet'])) {
+                    $detected['kredit'] = isset($detected['saldo']) && $detected['saldo'] > $detected['debet'] + 1
+                        ? $detected['debet'] + 1
+                        : $detected['debet'] + 1;
+                    $colMap = $detected;
+                }
+
+                return true;
+            }
+
+            $kredit = $this->cleanNumeric($row[$colMap['kredit']] ?? 0);
+            if ($kredit <= 0.001) {
+                return true;
+            }
+
+            $armada = strtoupper(trim((string) ($row[$colMap['armada']] ?? '')));
+            $driver = strtoupper(trim((string) ($row[$colMap['driver'] ?? -1] ?? '')));
+            $rute = strtoupper(trim((string) ($row[$colMap['rute']] ?? '')));
+            $sj = strtoupper(trim((string) ($row[$colMap['sj'] ?? -1] ?? '')));
+            $desc = trim((string) ($row[$colMap['desc'] ?? -1] ?? ''));
+            $upperDesc = strtoupper($desc);
+
+            if (str_contains($armada, 'SALDO') || str_contains($armada, 'BRI KAS')) {
+                return true;
+            }
+
+            // Pengecualian 1: transfer internal ke Kas Kecil, mutasi saldo, & bon sementara
+            if (str_contains($armada, 'KAS KECIL')
+                || str_contains($rute, 'KAS KECIL')
+                || str_contains($armada, 'BON ')
+                || str_contains($rute, 'BON ')
+                || $armada === 'MUTASI'
+                || $rute === 'MUTASI'
+            ) {
+                $skippedInternal++;
+
+                return true;
+            }
+
+            $isExplicitExpense = str_contains($rute, 'BIAYA')
+                || str_contains($sj, 'BIAYA')
+                || str_contains($armada, 'BIAYA')
+                || str_contains($driver, 'BIAYA')
+                || str_starts_with($armada, 'ADM')
+                || str_contains($armada, 'CLAIM')
+                || $armada === 'TAX'
+                || str_starts_with($upperDesc, 'PLN')
+                || str_starts_with($upperDesc, 'TLKM')
+                || str_starts_with($upperDesc, 'BRIVA');
+
+            // Pengecualian 2: transfer borongan / uang jalan supir per rute (sudah dihitung di OA List)
+            if (! $isExplicitExpense || str_contains($armada, 'BORG')) {
+                $skippedBorongan++;
+
+                return true;
+            }
+
+            $parsedDate = $this->parseFlexibleDate($row[$colMap['date'] ?? 0] ?? null);
+            $rowPeriod = $parsedDate ? $parsedDate->copy()->startOfMonth()->format('Y-m-d') : $targetPeriod;
+
+            if ($filterPeriod && $rowPeriod !== $targetPeriod) {
+                $skippedPeriod++;
+
+                return true;
+            }
+
+            $rows[] = [
+                'period' => $rowPeriod,
+                'armada' => $armada,
+                'rute' => $rute,
+                'desc' => $desc,
+                'amount' => $kredit,
+            ];
+            $includedTotal += $kredit;
+
+            return true;
+        });
+
+        if ($colMap === null) {
+            throw new \InvalidArgumentException(
+                "Header tabel Laporan Kas BRI (ARMADA, RUTE, Debet) pada sheet '{$targetSheet}' file '{$filename}' tidak ditemukan."
+            );
+        }
+
+        return [
+            'rows' => $rows,
+            'included_count' => count($rows),
+            'included_total' => $includedTotal,
+            'skipped_borongan' => $skippedBorongan,
+            'skipped_internal' => $skippedInternal,
+            'skipped_period' => $skippedPeriod,
+        ];
+    }
+
+    /**
+     * Ekstrak pengeluaran biaya harian dari LAP KAS KECIL Xtrans (kolom Keluar K; abaikan kolom Masuk E).
+     *
+     * @return array{rows: array<int, array{period: string, armada: string, desc: string, amount: float}>, included_count: int, included_total: float, skipped_period: int}
+     */
+    protected function parseXtransPettyCashRows(
+        string $filePath,
+        string $filename,
+        string $targetSheet,
+        string $targetPeriod,
+        bool $filterPeriod
+    ): array {
+        $colMap = null;
+        $rows = [];
+        $includedTotal = 0.0;
+        $skippedPeriod = 0;
+
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedPeriod, $targetPeriod, $filterPeriod): bool {
+            if ($colMap === null) {
+                $upperRow = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $detected = [];
+                foreach ($upperRow as $idx => $cellText) {
+                    if ($cellText === 'TANGGAL' && ! isset($detected['date'])) {
+                        $detected['date'] = (int) $idx;
+                    } elseif ($cellText === 'KETERANGAN') {
+                        $detected['desc'] = (int) $idx;
+                    } elseif ($cellText === 'ARMADA') {
+                        $detected['armada'] = (int) $idx;
+                    } elseif ($cellText === 'K') {
+                        $detected['kredit'] = (int) $idx;
+                    }
+                }
+
+                if (isset($detected['desc'], $detected['armada'], $detected['kredit'])) {
+                    $colMap = $detected;
+                }
+
+                return true;
+            }
+
+            $kredit = $this->cleanNumeric($row[$colMap['kredit']] ?? 0);
+            if ($kredit <= 0.001) {
+                return true;
+            }
+
+            $desc = trim((string) ($row[$colMap['desc']] ?? ''));
+            $armada = strtoupper(trim((string) ($row[$colMap['armada']] ?? '')));
+            if ($desc === '' || preg_match('/^(saldo|total|grand total)\b/i', $desc)) {
+                return true;
+            }
+
+            $parsedDate = $this->parseFlexibleDate($row[$colMap['date'] ?? 0] ?? null);
+            $rowPeriod = $parsedDate ? $parsedDate->copy()->startOfMonth()->format('Y-m-d') : $targetPeriod;
+
+            if ($filterPeriod && $rowPeriod !== $targetPeriod) {
+                $skippedPeriod++;
+
+                return true;
+            }
+
+            $rows[] = [
+                'period' => $rowPeriod,
+                'armada' => $armada,
+                'desc' => $desc,
+                'amount' => $kredit,
+            ];
+            $includedTotal += $kredit;
+
+            return true;
+        });
+
+        if ($colMap === null) {
+            throw new \InvalidArgumentException(
+                "Header tabel Kas Kecil (KETERANGAN, ARMADA, K) pada sheet '{$targetSheet}' file '{$filename}' tidak ditemukan."
+            );
+        }
+
+        return [
+            'rows' => $rows,
+            'included_count' => count($rows),
+            'included_total' => $includedTotal,
+            'skipped_period' => $skippedPeriod,
+        ];
+    }
+
+    /**
+     * Petakan beban kas Xtrans (BRI & Kas Kecil) ke kode & nama akun resmi P&L Xtrans (5000-*, 6000-*, 8000-*).
+     *
+     * @return array{category: string, account_code: string, account_name: string}
+     */
+    protected function classifyXtransCashExpense(string $armada, string $rute, string $desc): array
+    {
+        $uArm = strtoupper(trim($armada));
+        $uRute = strtoupper(trim($rute));
+        $uDesc = strtoupper(trim($desc));
+        $text = "{$uArm} {$uRute} {$uDesc}";
+        $isGeneral = str_contains($uArm, 'BIAYA UMUM') || str_contains($uRute, 'BIAYA UMUM');
+        $hasTruckPlate = preg_match('/\b(G|B|H|R|K|AB|AD|AE|AA)\s*\d{3,4}\s*[A-Z]{1,3}\b/i', $uArm) === 1
+            || str_contains($uRute, 'BIAYA ARMADA');
+
+        if (str_starts_with($uArm, 'ADM')) {
+            return ['category' => 'other_expense', 'account_code' => '8000-002', 'account_name' => 'Biaya Administrasi Bank & Buku Cek/Giro'];
+        }
+        if ($uArm === 'TAX') {
+            return ['category' => 'other_expense', 'account_code' => '8000-001', 'account_name' => 'Biaya Pajak Final Atas Bunga Bank'];
+        }
+        if (str_contains($uArm, 'CLAIM') || str_contains($uDesc, 'CLAIM')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-003', 'account_name' => 'Biaya Klaim Barang Rusak dari depo'];
+        }
+        if (str_contains($text, 'LAKA')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-038', 'account_name' => 'Biaya LAKA'];
+        }
+        if (str_contains($text, 'STNK') || str_contains($text, 'SKRB') || str_contains($text, 'KIR ')) {
+            return ['category' => 'cogs', 'account_code' => '5000-017', 'account_name' => 'COGS - Pengurusan adm Kendaraan (STNK dll)'];
+        }
+        if (str_contains($text, 'PPH') || str_contains($text, 'PAJAK') || str_contains($text, 'SLF') || str_contains($text, 'PBG') || str_contains($text, 'MATERAI')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-019', 'account_name' => 'Biaya Pajak'];
+        }
+        if (str_contains($text, 'BPJS')) {
+            return ['category' => 'opex', 'account_code' => '6000-01-002', 'account_name' => 'Biaya BPJS Ditanggung perusahaan'];
+        }
+        if (str_contains($text, 'GAJI') || str_contains($text, 'UPAH')) {
+            return ['category' => 'opex', 'account_code' => '6000-01-001', 'account_name' => 'Biaya Gaji'];
+        }
+        if (str_contains($text, 'THR')) {
+            return ['category' => 'opex', 'account_code' => '6000-01-003', 'account_name' => 'Biaya THR'];
+        }
+        if (str_contains($text, 'ASS') || str_contains($text, 'ASURANSI')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-007', 'account_name' => 'Biaya Asuransi'];
+        }
+        if (str_contains($text, 'GPS')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-008', 'account_name' => 'Biaya GPS'];
+        }
+        if (str_contains($text, 'SEWA')) {
+            if (str_contains($text, 'GARASI') || str_contains($text, 'GUDANG') || str_contains($text, 'LAHAN')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-001', 'account_name' => 'Biaya Sewa Garasi'];
+            }
+
+            return ['category' => 'opex', 'account_code' => '6000-02-011', 'account_name' => 'Biaya Sewa Mobil'];
+        }
+        if (str_contains($text, 'PLN') || str_contains($text, 'LISTRIK') || str_contains($text, 'PDAM')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-005', 'account_name' => 'Biaya Listrik & Air'];
+        }
+        if (str_contains($text, 'ABONEMEN')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-012', 'account_name' => 'Biaya Abonemen'];
+        }
+        if (str_contains($text, 'TLKM') || str_contains($text, 'INTERNET') || str_contains($text, 'INTRNT') || str_contains($text, 'WIFI') || str_contains($text, 'TELEPON') || str_contains($text, 'TELPON') || str_contains($text, 'PULSA') || str_contains($text, 'QUOTA') || str_contains($text, 'BRIVA')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-004', 'account_name' => 'Biaya Internet, Telepon & Kabel'];
+        }
+        if (str_contains($text, 'ATK') || str_contains($text, 'FOTOCOPY')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-015', 'account_name' => 'Perlengkapan dan alat tulis kantor'];
+        }
+        if (str_contains($text, 'JAGA') && (str_contains($text, 'MALAM') || str_contains($text, 'MALM'))) {
+            return ['category' => 'opex', 'account_code' => '6000-02-009', 'account_name' => 'Biaya Keamanan'];
+        }
+        if (str_contains($text, 'PAKET') && ! str_contains($text, 'INTRNT') && ! str_contains($text, 'INTERNET')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-017', 'account_name' => 'Biaya Kurir & Pengiriman'];
+        }
+        if (str_contains($text, 'SAPU') || str_contains($text, 'DAPUR') || str_contains($text, 'BI RT')) {
+            return ['category' => 'opex', 'account_code' => '6000-02-013', 'account_name' => 'Biaya Keperluan & Perlengkapan Dapur'];
+        }
+        if (str_contains($text, 'SOLAR') || str_contains($text, 'BBM') || str_contains($text, 'SPBU')) {
+            if ($isGeneral && ! $hasTruckPlate) {
+                return ['category' => 'opex', 'account_code' => '6000-02-006', 'account_name' => 'Biaya BBM operasinal (non armada)'];
+            }
+
+            return ['category' => 'cogs', 'account_code' => '5000-011', 'account_name' => 'COGS - BBM tambahan'];
+        }
+        if (str_contains($text, 'STORING')) {
+            return ['category' => 'cogs', 'account_code' => '5000-018', 'account_name' => 'COGS - Biaya Storing'];
+        }
+        if (str_contains($text, 'TKBM') || str_contains($text, 'BONGKAR')) {
+            return ['category' => 'cogs', 'account_code' => '5000-013', 'account_name' => 'COGS - Biaya Bongkar'];
+        }
+        if (str_contains($text, 'ATNSI') || str_contains($text, 'ATNTSI') || str_contains($text, 'ATENSI') || preg_match('/\bMEL\b/', $text)) {
+            return ['category' => 'cogs', 'account_code' => '5000-015', 'account_name' => 'COGS - Atensi & Mel'];
+        }
+        if (str_contains($text, 'BRMLM') || str_contains($text, 'BERMALAM') || str_contains($text, 'PARKIR') || str_contains($text, 'PARKR')) {
+            return ['category' => 'cogs', 'account_code' => '5000-014', 'account_name' => 'COGS - Parkir & Bermalam'];
+        }
+        if (str_contains($text, 'PLAT B')) {
+            return ['category' => 'cogs', 'account_code' => '5000-012', 'account_name' => 'COGS - Transfer ke Plat B'];
+        }
+        if (preg_match('/(ONDERDIL|BAUT|\bBAN\b|TMBL|TAMBAL|BEARING|FILTER|FLTR|SLNG|SELANG|\bOLI\b|DYNAMO|DINAMO|LAMPU|WIPER|RADIATOR|SIEL|SEAL|KRUK|CAT|SIKAFLEX)/', $text)) {
+            return ['category' => 'cogs', 'account_code' => '5000-700', 'account_name' => 'COGS - Biaya Onderdil'];
+        }
+        if ($hasTruckPlate) {
+            return ['category' => 'cogs', 'account_code' => '5000-016', 'account_name' => 'COGS - Service Kecil & UM yang melekat'];
+        }
+
+        return ['category' => 'opex', 'account_code' => '6000-02-034', 'account_name' => 'Biaya Lain-Lain'];
+    }
+
+    /**
+     * Petakan nama produk MJX OA ke kode & nama akun resmi P&L Xtrans (4000-* Omset, 5000-* HPP Borongan).
+     *
+     * @return array{rev_code: string, rev_name: string, cogs_code: string, cogs_name: string}
+     */
+    protected function classifyXtransOaProduct(string $product): array
+    {
+        $u = strtoupper(trim($product));
+
+        return match (true) {
+            str_contains($u, 'RETUR') || str_contains($u, 'BOTOL KOSONG') => [
+                'rev_code' => '4000-05',
+                'rev_name' => 'Pendapatan Ekspedisi - Galon Aqua Botol Kosong',
+                'cogs_code' => '5000-005',
+                'cogs_name' => 'COGS - Biaya Borongan - Galon Aqua Botol Kosong',
+            ],
+            (str_contains($u, 'GALLON') || str_contains($u, 'GALON')) && str_contains($u, 'AQUA') => [
+                'rev_code' => '4000-03',
+                'rev_name' => 'Pendapatan Ekspedisi - Galon Aqua',
+                'cogs_code' => '5000-003',
+                'cogs_name' => 'COGS - Biaya Borongan-Galon AQua',
+            ],
+            (str_contains($u, 'GALLON') || str_contains($u, 'GALON')) && str_contains($u, 'VIT') => [
+                'rev_code' => '4000-04',
+                'rev_name' => 'Pendapatan Ekspedisi - Galon VIT',
+                'cogs_code' => '5000-004',
+                'cogs_name' => 'COGS - Biaya Borongan- Galon VIT',
+            ],
+            str_contains($u, 'BUSA') && str_contains($u, 'NON PPH') => [
+                'rev_code' => '4000-09',
+                'rev_name' => 'Pendapatan Ekspedisi - Busa Non PPh',
+                'cogs_code' => '5000-009',
+                'cogs_name' => 'COGS - Biaya Borongan- Busa Non Pph',
+            ],
+            str_contains($u, 'BUSA') => [
+                'rev_code' => '4000-06',
+                'rev_name' => 'Pendapatan Ekspedisi - Busa',
+                'cogs_code' => '5000-006',
+                'cogs_name' => 'COGS - Biaya Borongan- Busa',
+            ],
+            str_contains($u, 'ABC') && str_contains($u, 'MULTI DROP') => [
+                'rev_code' => '4000-08',
+                'rev_name' => 'Pendapatan Ekspedisi - Multi Drop ABC',
+                'cogs_code' => '5000-008',
+                'cogs_name' => 'COGS - Biaya Borongan- Multi Drop ABC',
+            ],
+            str_contains($u, 'ABC') => [
+                'rev_code' => '4000-07',
+                'rev_name' => 'Pendapatan Ekspedisi - ABC',
+                'cogs_code' => '5000-007',
+                'cogs_name' => 'COGS - Biaya Borongan- ABC',
+            ],
+            str_contains($u, 'TIV') => [
+                'rev_code' => '4000-10',
+                'rev_name' => 'Pendapatan Ekspedisi - TIV',
+                'cogs_code' => '5000-010',
+                'cogs_name' => 'COGS - Biaya Borongan-TIV',
+            ],
+            str_contains($u, 'AQUA') => [
+                'rev_code' => '4000-01',
+                'rev_name' => 'Pendapatan Ekspedisi - SPS Aqua',
+                'cogs_code' => '5000-001',
+                'cogs_name' => 'COGS - Biaya Borongan - SPS Aqua',
+            ],
+            str_contains($u, 'VIT') => [
+                'rev_code' => '4000-02',
+                'rev_name' => 'Pendapatan Ekspedisi - SPS VIT',
+                'cogs_code' => '5000-002',
+                'cogs_name' => 'COGS - Biaya Borongan - SPS VIT',
+            ],
+            default => [
+                'rev_code' => '4000-11',
+                'rev_name' => 'Pendapatan Ekspedisi - lainnya',
+                'cogs_code' => '5000-023',
+                'cogs_name' => 'COGS - Biaya Borongan - Lainnya',
+            ],
+        };
     }
 
     /**

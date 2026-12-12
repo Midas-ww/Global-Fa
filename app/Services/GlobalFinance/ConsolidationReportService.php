@@ -425,11 +425,11 @@ class ConsolidationReportService
         $prevPeriod = Carbon::parse($period)->subMonth()->format('Y-m-d');
 
         $queryCur = GlobalFinancialRecord::query()
-            ->where('period', $period)
+            ->whereDate('period', $period)
             ->where('report_type', 'pnl');
 
         $queryPrev = GlobalFinancialRecord::query()
-            ->where('period', $prevPeriod)
+            ->whereDate('period', $prevPeriod)
             ->where('report_type', 'pnl');
 
         if ($buCode) {
@@ -457,22 +457,25 @@ class ConsolidationReportService
         $reportSections = [];
         foreach ($categories as $catKey => $catTitle) {
             $items = [];
-            // Ambil semua akun unik di kategori ini
-            $accountNames = $curRecs->where('category', $catKey)->pluck('account_name')
-                ->merge($prevRecs->where('category', $catKey)->pluck('account_name'))
-                ->unique();
+            // Kelompokkan akun berdasarkan nama yang dinormalisasi (cegah duplikat baris akibat selisih spasi)
+            $curCatRecs = $curRecs->where('category', $catKey);
+            $prevCatRecs = $prevRecs->where('category', $catKey);
+            $curGrouped = $curCatRecs->groupBy(fn ($r): string => $this->normalizeAccountNameKey((string) $r->account_name));
+            $prevGrouped = $prevCatRecs->groupBy(fn ($r): string => $this->normalizeAccountNameKey((string) $r->account_name));
+            $accountKeys = $curGrouped->keys()->merge($prevGrouped->keys())->unique();
 
             $subtotalCur = 0;
             $subtotalPrev = 0;
 
-            foreach ($accountNames as $accName) {
-                $matchedCur = $curRecs->where('category', $catKey)->where('account_name', $accName);
-                $matchedPrev = $prevRecs->where('category', $catKey)->where('account_name', $accName);
+            foreach ($accountKeys as $accKey) {
+                $matchedCur = $curGrouped->get($accKey, collect());
+                $matchedPrev = $prevGrouped->get($accKey, collect());
                 $curAmount = (float) $matchedCur->sum('amount');
                 $prevAmount = (float) $matchedPrev->sum('amount');
 
                 $firstRec = $matchedCur->first() ?? $matchedPrev->first();
                 $accCode = $firstRec->account_code ?? null;
+                $displayName = trim((string) (preg_replace('/\s+/', ' ', (string) ($firstRec->account_name ?? '')) ?? ''));
                 $buCodeOfItem = $firstRec->business_unit_code ?? null;
 
                 $variance = $curAmount - $prevAmount;
@@ -481,7 +484,7 @@ class ConsolidationReportService
                 $items[] = [
                     'record_id' => $matchedCur->first()?->id,
                     'account_code' => $accCode,
-                    'account_name' => $accName,
+                    'account_name' => $displayName,
                     'category' => $catKey,
                     'business_unit_code' => $buCodeOfItem,
                     'entity_code' => $firstRec?->entity_code,
@@ -760,12 +763,12 @@ class ConsolidationReportService
             }
 
             $isSkeleton = $records->isEmpty();
-            $existingByName = $records->groupBy(fn ($r) => strtolower($r->category).'_'.strtolower(trim($r->account_name)));
+            $existingByName = $records->groupBy(fn ($r): string => strtolower($r->category).'_'.$this->normalizeAccountNameKey((string) $r->account_name));
 
             $merged = collect();
 
             foreach ($skeletonAccounts as $skel) {
-                $key = strtolower($skel->category).'_'.strtolower(trim($skel->account_name));
+                $key = strtolower($skel->category).'_'.$this->normalizeAccountNameKey((string) $skel->account_name);
                 if ($existingByName->has($key)) {
                     foreach ($existingByName->get($key) as $matchedRec) {
                         $merged->push($matchedRec);
@@ -861,5 +864,16 @@ class ConsolidationReportService
 
             return ($r->status ?? 'final') === 'running';
         });
+    }
+
+    /**
+     * Normalisasi kunci nama akun (spasi ganda & spasi sekitar tanda hubung) untuk pencocokan antar periode.
+     */
+    protected function normalizeAccountNameKey(string $name): string
+    {
+        $collapsed = preg_replace('/\s+/', ' ', trim($name)) ?? trim($name);
+        $normalizedHyphen = preg_replace('/\s*-\s*/', ' - ', $collapsed) ?? $collapsed;
+
+        return strtolower($normalizedHyphen);
     }
 }

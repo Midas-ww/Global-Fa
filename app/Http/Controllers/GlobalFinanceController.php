@@ -1315,7 +1315,7 @@ class GlobalFinanceController extends Controller
         }
 
         $validated = $request->validate([
-            'mode' => 'required|string|in:kandang,aqua,fmcg,dkk,mohala,sangria,abc,ccod,universal',
+            'mode' => 'required|string|in:kandang,aqua,fmcg,dkk,mohala,sangria,abc,ccod,xtrans,universal',
             'business_unit_code' => 'nullable|string|exists:global_business_units,code',
             'period' => 'required|date_format:Y-m',
             'date_from' => 'nullable|date',

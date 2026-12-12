@@ -7,7 +7,9 @@ use App\Models\GlobalFinancialRecord;
 use App\Models\GlobalIngestionLog;
 use App\Models\User;
 use App\Models\UserBusinessUnit;
+use App\Services\GlobalFinance\ConsolidationReportService;
 use App\Services\GlobalFinance\ExcelIngestionService;
+use App\Services\GlobalFinance\TempImportService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -39,6 +41,7 @@ class TempImportTest extends TestCase
         foreach ([
             ['code' => 'aqua', 'name' => 'AQUA', 'sort_order' => 1],
             ['code' => 'fmcg', 'name' => 'Unilever', 'sort_order' => 2],
+            ['code' => 'xtrans', 'name' => 'Xtrans', 'sort_order' => 3],
             ['code' => 'kandang', 'name' => 'Kandang', 'sort_order' => 6],
             ['code' => 'mohala', 'name' => 'Mohala', 'sort_order' => 11],
             ['code' => 'sangria', 'name' => 'Sangria', 'sort_order' => 12],
@@ -1303,6 +1306,272 @@ class TempImportTest extends TestCase
 
         $this->assertEquals(50000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('category', 'revenue')->sum('amount'));
         $this->assertEquals(0.0, (float) GlobalFinancialRecord::where('business_unit_code', 'aqua')->where('category', 'opex')->sum('amount'));
+    }
+
+    public function test_xtrans_oa_list_preview_and_commit_parses_galon_and_sps_without_double_counting(): void
+    {
+        $galonPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $summary = $ss->getActiveSheet();
+            $summary->setTitle('Summary Omset');
+            $summary->setCellValue('A1', 'Summary');
+
+            $master = $ss->createSheet();
+            $master->setTitle('Master Data');
+            $master->setCellValue('A1', 'PT Mekar Jaya Xtrans Jaya');
+            $master->setCellValue('A3', 'Periode November 2026');
+            // Header total pada baris 3 tidak boleh ikut terhitung ulang
+            $master->setCellValue('K3', 999999999);
+            $master->setCellValue('L3', 999999999);
+
+            $master->fromArray(
+                ['No', 'Nama Produk', 'No. Pol', 'Driver', 'Srt Jln', 'Tgl', 'NO CO.', 'Tujuan', 'Varian', 'O A', 'Total', 'BORONGAN'],
+                null,
+                'A5'
+            );
+            $master->fromArray([1, 'GALLON AQUA', 'G 8202 OA', 'MERGO', '5072', 46327, '220', 'WNSMJN', 1008, 1766.02, 2000000, 1000000], null, 'A6');
+            $master->fromArray([2, 'RETUR AQUA BOTOL KOSONG', 'G 8202 OA', 'MERGO', '5073', 46328, '221', 'WNSMJN', 1008, 500, 500000, 0], null, 'A7');
+            // Baris bulan Desember harus tersaring saat filter_period=1
+            $master->fromArray([3, 'GALLON AQUA', 'G 8202 OA', 'MERGO', '5074', 46357, '222', 'WNSMJN', 1008, 500, 8000000, 4000000], null, 'A8');
+        }, '2026 11 NOVEMBER MJX OA List Galon.xlsx');
+
+        $spsPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $summary = $ss->getActiveSheet();
+            $summary->setTitle('Summary Borongan');
+            $summary->setCellValue('A1', 'Summary');
+
+            $master = $ss->createSheet();
+            $master->setTitle('Master Data');
+            $master->fromArray(
+                ['No', 'Nama Produk', 'No. Pol', 'Driver', 'Srt Jln', 'Tgl', 'NO CO.', 'Tujuan', 'Varian', 'OA', 'Total', 'BORONGAN'],
+                null,
+                'A5'
+            );
+            $master->fromArray([1, 'AQUA 550ML', 'B 9157 UEW', 'HARIS', '9051', 46337, '905', 'KNGPRW', 1560, 1688, 3000000, 1500000], null, 'A6');
+            $master->fromArray([2, 'VIT 200ML', 'B 9157 UEW', 'HARIS', '9052', 46340, '906', 'AMBMJN', 2800, 1200, 1500000, 700000], null, 'A7');
+        }, '2026 11 NOVEMBER MJX OA LIST SPS.xlsx');
+
+        $previewRes = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'xtrans',
+            'period' => '2026-11',
+            'filter_period' => '1',
+            'files' => [
+                new UploadedFile($galonPath, '2026 11 NOVEMBER MJX OA List Galon.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($spsPath, '2026 11 NOVEMBER MJX OA LIST SPS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+
+        $previewRes->assertOk();
+        $preview = $previewRes->json('preview');
+        $this->assertSame('xtrans', $preview['business_unit_code']);
+        $this->assertEquals(7000000.0, (float) $preview['summary']['revenue']);
+        $this->assertEquals(3200000.0, (float) $preview['summary']['cogs']);
+        $this->assertEquals(3800000.0, (float) $preview['summary']['gross_profit']);
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'xtrans',
+            'filename_label' => $preview['filename_label'],
+            'mode' => 'xtrans',
+            'records' => $preview['records'],
+        ])->assertOk();
+
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-11-01',
+            'category' => 'revenue',
+            'account_code' => '4000-03',
+            'amount' => 2000000,
+            'status' => 'running',
+            'source_type' => 'excel_temp',
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-11-01',
+            'category' => 'cogs',
+            'account_code' => '5000-001',
+            'amount' => 1500000,
+            'status' => 'running',
+            'source_type' => 'excel_temp',
+        ]);
+
+        @unlink($galonPath);
+        @unlink($spsPath);
+
+        // Uji juga kedua berkas real November Xtrans jika tersedia di disk lokal
+        $realGalon = 'D:/Excel Global Fa/Satu Pintu & Xtrans/2026 11 NOVEMBER MJX OA List Galon.xlsx';
+        $realSps = 'D:/Excel Global Fa/Satu Pintu & Xtrans/2026 11 NOVEMBER MJX OA LIST SPS.xlsx';
+        if (file_exists($realGalon) && file_exists($realSps)) {
+            $realRes = app(TempImportService::class)->previewTempImport('xtrans', [
+                ['path' => $realGalon, 'name' => basename($realGalon)],
+                ['path' => $realSps, 'name' => basename($realSps)],
+            ], ['period' => '2026-11', 'filter_period' => true]);
+
+            $this->assertEqualsWithDelta(3792182674.12, (float) $realRes['summary']['revenue'], 1.0);
+            $this->assertEqualsWithDelta(1876197967.00, (float) $realRes['summary']['cogs'], 1.0);
+        }
+    }
+
+    public function test_xtrans_four_file_bundle_excludes_driver_borongan_and_internal_petty_cash_transfers(): void
+    {
+        $galonPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $master = $ss->getActiveSheet();
+            $master->setTitle('Master Data');
+            $master->fromArray(
+                ['No', 'Nama Produk', 'No. Pol', 'Driver', 'Srt Jln', 'Tgl', 'NO CO.', 'Tujuan', 'Varian', 'O A', 'Total', 'BORONGAN'],
+                null,
+                'A5'
+            );
+            $master->fromArray([1, 'GALLON AQUA', 'G 8940 OA', 'NGADIMAN', '5072', 46328, '220', 'WNSKJN', 1008, 1700, 3000000, 1605000], null, 'A6');
+        }, 'OA List Galon.xlsx');
+
+        $briPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'PT. MEKAR JAYA X-TRANS JAYA');
+            $nov->setCellValue('A2', 'LAPORAN KAS BRI');
+            $nov->fromArray(['Tanggal', 'ARMADA', 'DRIVER', 'RUTE', 'SJ', 'Tanggal', 'Transaksi', 'Transaksi', 'Debet', 0, 'SALDO'], null, 'A5');
+            // Saldo masuk & transfer internal kas kecil harus dikecualikan
+            $nov->fromArray([46327, "SALDO OKT '26", "SALDO OKT '26", "SALDO OKT '26", '', 46327, 'Saldo Awal', 'Saldo Awal', 60000000, 0, 60000000], null, 'A6');
+            $nov->fromArray([46328, 'KAS KECIL', 'KAS KECIL', 'KAS KECIL', '', 46328, 'ORET2ANVIAAGUNG', 'ORET2AN', 0, 1500000, 58500000], null, 'A7');
+            // Borongan rute supir harus dikecualikan karena sudah masuk dari OA List
+            $nov->fromArray([46328, 'G8940OA', 'NGADIMAN', 'WBKJEN', '', 46328, 'G8940OAWBKJENNGADIMAN', 'IFT_TO_NGADIMAN', 0, 1605000, 56895000], null, 'A8');
+            // Biaya armada (COGS) & Biaya Umum (OPEX) & Adm Bank (Other Expense) harus masuk
+            $nov->fromArray([46328, 'G8241OA', 'HENDRA', 'BIAYA ARMADA', 'BIAYA ARMADA', 46328, 'BEARING + FILTER SOLAR', '', 0, 400000, 56495000], null, 'A9');
+            $nov->fromArray([46329, 'BIAYA UMUM', 'BIAYA UMUM', 'BIAYA UMUM', '', 46329, 'BIAYA UMUMGAJIADMXTRANSVIAHO', '', 0, 2000000, 54495000], null, 'A10');
+            $nov->fromArray([46329, 'ADM BI FAST', 'ADM BI FAST', 'ADM BI FAST', '', 46329, 'BFST139000', '', 0, 2500, 54492500], null, 'A11');
+
+            // Sheet duplikat NOV '26 (2) tidak boleh ikut dihitung ganda
+            $dup = clone $nov;
+            $dup->setTitle("NOV '26 (2)");
+            $ss->addSheet($dup);
+        }, 'LAP KAS NOV 26 TITIE.xlsx');
+
+        $kasKecilPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'CV. MEKAR JAYA X-TRANS');
+            $nov->setCellValue('A2', 'LAPORAN KAS KECIL');
+            $nov->fromArray(['TANGGAL ', 'KETERANGAN', 'ARMADA', 'DRIVER', 'D', 'K', 'SALDO'], null, 'A6');
+            // Masuk kas dari BRI tidak boleh dihitung
+            $nov->fromArray([46328, 'KAS', 'BRI', 'XTRANS', 1500000, 0, 1500000], null, 'A7');
+            // Pengeluaran harian Kas Kecil masuk P&L
+            $nov->fromArray([46328, 'STORING TEGAL REM MACET', 'G 8291 OA', 'YUNIAR', 0, 450000, 1050000], null, 'A8');
+            $nov->fromArray([46329, 'TAG LISTRIK XTRANS SETONO VIA HO', 'BIAYA UMUM', 'HO', 0, 200000, 850000], null, 'A9');
+        }, 'LAP KAS KECIL NOV 26NEW.xlsx');
+
+        $previewRes = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'xtrans',
+            'period' => '2026-11',
+            'filter_period' => '1',
+            'files' => [
+                new UploadedFile($galonPath, 'OA List Galon.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($briPath, 'LAP KAS NOV 26 TITIE.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($kasKecilPath, 'LAP KAS KECIL NOV 26NEW.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+
+        $previewRes->assertOk();
+        $preview = $previewRes->json('preview');
+        // Revenue: 3.000.000
+        $this->assertEquals(3000000.0, (float) $preview['summary']['revenue']);
+        // COGS: 1.605.000 (borongan OA saja, bukan 2x!) + 400.000 (onderdil BRI) + 450.000 (storing Kas Kecil) = 2.455.000
+        $this->assertEquals(2455000.0, (float) $preview['summary']['cogs']);
+        // OPEX: 2.000.000 (gaji BRI) + 200.000 (listrik Kas Kecil) = 2.200.000
+        $this->assertEquals(2200000.0, (float) $preview['summary']['opex']);
+        // Other Expense: 2.500 (Adm BI Fast)
+        $this->assertEquals(2500.0, (float) $preview['summary']['other_expense']);
+
+        @unlink($galonPath);
+        @unlink($briPath);
+        @unlink($kasKecilPath);
+
+        // Verifikasi juga gabungan keempat berkas asli November Xtrans jika tersedia di disk lokal
+        $realFiles = [
+            'D:/Excel Global Fa/Satu Pintu & Xtrans/2026 11 NOVEMBER MJX OA List Galon.xlsx',
+            'D:/Excel Global Fa/Satu Pintu & Xtrans/2026 11 NOVEMBER MJX OA LIST SPS.xlsx',
+            "D:/Excel Global Fa/Satu Pintu & Xtrans/LAP KAS NOV  '26 TITIE.xlsx",
+            "D:/Excel Global Fa/Satu Pintu & Xtrans/LAP KAS KECIL NOV '26NEW (1).xlsx",
+        ];
+        if (collect($realFiles)->every(fn (string $p): bool => file_exists($p))) {
+            $bundleRes = app(TempImportService::class)->previewTempImport(
+                'xtrans',
+                array_map(fn (string $p): array => ['path' => $p, 'name' => basename($p)], $realFiles),
+                ['period' => '2026-11', 'filter_period' => true]
+            );
+
+            $this->assertEqualsWithDelta(3792182674.12, (float) $bundleRes['summary']['revenue'], 1.0);
+            $this->assertGreaterThan(1876197967.0, (float) $bundleRes['summary']['cogs']);
+            $this->assertGreaterThan(400000000.0, (float) $bundleRes['summary']['opex']);
+            $this->assertGreaterThan(0.0, (float) $bundleRes['summary']['other_expense']);
+        }
+    }
+
+    public function test_consolidated_pnl_merges_temp_and_final_accounts_ignoring_spacing_differences(): void
+    {
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-10-01',
+            'report_type' => 'pnl',
+            'category' => 'revenue',
+            'account_code' => '4000-01',
+            'account_name' => 'Pendapatan Ekspedisi -  SPS Aqua',
+            'amount' => 990000000,
+            'status' => 'final',
+            'source_type' => 'excel_upload',
+        ]);
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-10-01',
+            'report_type' => 'pnl',
+            'category' => 'cogs',
+            'account_code' => '5000-005',
+            'account_name' => 'COGS - Biaya Borongan- Galon Aqua Botol Kosong',
+            'amount' => 150000000,
+            'status' => 'final',
+            'source_type' => 'excel_upload',
+        ]);
+
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-11-01',
+            'report_type' => 'pnl',
+            'category' => 'revenue',
+            'account_code' => '4000-01',
+            'account_name' => 'Pendapatan Ekspedisi - SPS Aqua',
+            'amount' => 818000000,
+            'status' => 'running',
+            'source_type' => 'excel_temp',
+        ]);
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'xtrans',
+            'entity_code' => 'XTRANS',
+            'period' => '2026-11-01',
+            'report_type' => 'pnl',
+            'category' => 'cogs',
+            'account_code' => '5000-005',
+            'account_name' => 'COGS - Biaya Borongan - Galon Aqua Botol Kosong',
+            'amount' => 120000000,
+            'status' => 'running',
+            'source_type' => 'excel_temp',
+        ]);
+
+        $pnl = app(ConsolidationReportService::class)->getConsolidatedPnl('2026-11-01', 'xtrans');
+
+        $revItems = $pnl['sections']['revenue']['items'];
+        $cogsItems = $pnl['sections']['cogs']['items'];
+
+        $this->assertCount(1, $revItems);
+        $this->assertEquals(818000000.0, $revItems[0]['current_amount']);
+        $this->assertEquals(990000000.0, $revItems[0]['previous_amount']);
+        $this->assertSame('Pendapatan Ekspedisi - SPS Aqua', $revItems[0]['account_name']);
+
+        $this->assertCount(1, $cogsItems);
+        $this->assertEquals(120000000.0, $cogsItems[0]['current_amount']);
+        $this->assertEquals(150000000.0, $cogsItems[0]['previous_amount']);
     }
 
     /**
