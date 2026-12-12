@@ -26,6 +26,7 @@ class User extends Authenticatable
         'fa.vionaa@gmail.com' => ['sangria', 'mohala', 'iqos'],
         'fransiskalia21@gmail.com' => ['spbu', 'kandang', 'dkk'],
         'paskaliaspbu89@gmail.com' => ['spbu', 'kandang', 'dkk'],
+        'titizie@gmail.com' => ['xtrans'],
     ];
 
     protected $fillable = [

@@ -760,4 +760,61 @@ class UserUnitScopingTest extends TestCase
             $pnlResponse->assertOk();
         }
     }
+
+    public function test_titizie_account_is_scoped_exclusively_to_xtrans(): void
+    {
+        GlobalBusinessUnit::firstOrCreate(
+            ['code' => 'xtrans'],
+            [
+                'name' => 'Xtrans',
+                'data_source' => 'excel',
+                'sort_order' => 3,
+                'is_active' => true,
+            ]
+        );
+
+        $titie = User::factory()->create([
+            'email' => 'titizie@gmail.com',
+            'name' => 'TUTI PUJI HARTATI',
+        ]);
+
+        $this->assertFalse($titie->isUnrestrictedFinance());
+        $this->assertSame(['xtrans'], $titie->accessibleBusinessUnitCodes());
+        $this->assertTrue($titie->canAccessBusinessUnit('xtrans'));
+        $this->assertFalse($titie->canAccessBusinessUnit('fmcg'));
+        $this->assertFalse($titie->canAccessBusinessUnit('aqua'));
+        $this->assertFalse($titie->canAccessBusinessUnit('dkk'));
+        $this->assertFalse($titie->canAccessBusinessUnit('spbu'));
+        $this->assertFalse($titie->canAccessSyncMenu());
+        $this->assertFalse($titie->canManageMasterUnits());
+        $this->assertFalse($titie->canManageEliminations());
+
+        $this->actingAs($titie)
+            ->get(route('finance.pnl', ['business_unit' => 'xtrans']))
+            ->assertOk();
+
+        $this->actingAs($titie)
+            ->get(route('finance.balance-sheet', ['business_unit' => 'xtrans']))
+            ->assertOk();
+
+        $this->actingAs($titie)
+            ->get(route('finance.pnl', ['business_unit' => 'fmcg']))
+            ->assertOk()
+            ->assertViewHas('selectedBu', 'xtrans')
+            ->assertViewHas('isUnrestricted', false);
+
+        $this->actingAs($titie)
+            ->get(route('finance.balance-sheet', ['business_unit' => 'aqua']))
+            ->assertOk()
+            ->assertViewHas('selectedBu', 'xtrans')
+            ->assertViewHas('isUnrestricted', false);
+
+        $this->actingAs($titie)
+            ->get(route('finance.temp-import'))
+            ->assertForbidden();
+
+        $this->actingAs($titie)
+            ->get(route('finance.master.units'))
+            ->assertForbidden();
+    }
 }
