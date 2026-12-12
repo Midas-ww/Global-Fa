@@ -1574,6 +1574,108 @@ class TempImportTest extends TestCase
         $this->assertEquals(150000000.0, $cogsItems[0]['previous_amount']);
     }
 
+    public function test_xtrans_four_file_bundle_generates_raw_temp_balance_sheet_without_forcing_plug_account(): void
+    {
+        // Seed Oktober 2026 Neraca Xtrans termasuk kode/nama rumus lawas '=[3]BS Det.'!A7..A97
+        $prevRows = [
+            ['asset', "='[3]BS Det.'!A7", "='[3]BS Det.'!B7", 366177.0],
+            ['asset', "='[3]BS Det.'!A14", "='[3]BS Det.'!B14", 753398183.10],
+            ['asset', "='[3]BS Det.'!A22", "='[3]BS Det.'!B22", 5476614885.70],
+            ['asset', "='[3]BS Det.'!A97", "='[3]BS Det.'!B97", 62605748635.52],
+            ['liability', 'H', 'Hutang Dagang', 4395188765.07],
+            ['liability', 'K', 'Hutang Jangka Panjang', 11350572397.71],
+            ['equity', 'M', 'Retained earning & Adj', 54501418400.00],
+            ['equity', null, 'Current year income', -1411051681.46],
+        ];
+
+        foreach ($prevRows as [$cat, $code, $name, $amount]) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => 'xtrans',
+                'entity_code' => 'XTRANS',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'category' => $cat,
+                'account_code' => $code,
+                'account_name' => $name,
+                'amount' => $amount,
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]);
+        }
+
+        $oaPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $master = $ss->getActiveSheet();
+            $master->setTitle('Master Data');
+            $master->fromArray(
+                ['No', 'Nama Produk', 'No. Pol', 'Driver', 'Srt Jln', 'Tgl', 'NO CO.', 'Tujuan', 'Varian', 'O A', 'Total', 'BORONGAN'],
+                null,
+                'A5'
+            );
+            $master->fromArray([1, 'GALLON AQUA', 'G 8940 OA', 'NGADIMAN', '5072', 46328, '220', 'WNSKJN', 1008, 1700, 10000000, 4000000], null, 'A6');
+        }, 'OA List Galon BS.xlsx');
+
+        $briPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'PT. MEKAR JAYA X-TRANS JAYA');
+            $nov->setCellValue('A2', 'LAPORAN KAS BRI');
+            $nov->fromArray(['Tanggal', 'ARMADA', 'DRIVER', 'RUTE', 'SJ', 'Tanggal', 'Transaksi', 'Transaksi', 'Debet', 0, 'SALDO'], null, 'A5');
+            $nov->fromArray([46327, "SALDO OKT '26", "SALDO OKT '26", "SALDO OKT '26", '', 46327, 'Saldo Awal', 'Saldo Awal', 60000000, 0, 60000000], null, 'A6');
+            $nov->fromArray([46328, 'BRI KAS', 'BRI KAS', 'BRI KAS', '', 46328, 'DROPPING PUSAT', '', 50000000, 0, 110000000], null, 'A7');
+            $nov->fromArray([46328, 'PENDAPATAN LAIN2', 'PENDAPATAN LAIN2', 'PENDAPATAN LAIN2', '', 46328, 'PELUNASAN CUSTOMER', '', 3000000, 0, 113000000], null, 'A8');
+            $nov->fromArray([46329, 'BIAYA UMUM', 'BIAYA UMUM', 'BIAYA UMUM', '', 46329, 'BIAYA UMUMGAJIADMXTRANSVIAHO', '', 0, 1000000, 112000000], null, 'A9');
+        }, 'LAP KAS NOV 26 TITIE BS.xlsx');
+
+        $kasKecilPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'CV. MEKAR JAYA X-TRANS');
+            $nov->setCellValue('A2', 'LAPORAN KAS KECIL');
+            $nov->fromArray(['TANGGAL ', 'KETERANGAN', 'ARMADA', 'DRIVER', 'D', 'K', 'SALDO'], null, 'A6');
+            $nov->fromArray([46327, "SALDO KAS KECIL BULAN OKT '26", 'BRI', 'XTRANS', 366177, 0, 366177], null, 'A7');
+            $nov->fromArray([46328, 'TAMBAL BAN', 'G 8291 OA', 'YUNIAR', 0, 100000, 266177], null, 'A8');
+        }, 'LAP KAS KECIL NOV 26 BS.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('xtrans', [
+            ['path' => $oaPath, 'name' => basename($oaPath)],
+            ['path' => $briPath, 'name' => basename($briPath)],
+            ['path' => $kasKecilPath, 'name' => basename($kasKecilPath)],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        $bsRecords = collect($preview['records'])->where('report_type', 'balance_sheet')->values();
+        $this->assertTrue($bsRecords->isNotEmpty());
+
+        // Tidak boleh ada akun penyeimbang/plug buatan; selisih asli akibat dropping Rp 50 jt + 4 jt borongan belum cair tetap terlihat
+        $this->assertNull($bsRecords->firstWhere('account_code', 'A.2-TEMP'));
+
+        $kasKecil = $bsRecords->firstWhere('account_code', 'A.1');
+        $bank = $bsRecords->firstWhere('account_code', 'A.2');
+        $piutang = $bsRecords->firstWhere('account_code', 'B');
+        $income = $bsRecords->firstWhere('account_name', 'Current year income');
+
+        $this->assertNotNull($kasKecil);
+        $this->assertEqualsWithDelta(266177.0, (float) $kasKecil['amount'], 0.01);
+        $this->assertEqualsWithDelta(753398183.10 + 52000000.0, (float) $bank['amount'], 0.01);
+        $this->assertEqualsWithDelta(5476614885.70 + 10000000.0 - 3000000.0, (float) $piutang['amount'], 0.01);
+        // Net profit = 10.000.000 - 4.000.000 - 1.000.000 - 100.000 = 4.900.000
+        $this->assertEqualsWithDelta(-1411051681.46 + 4900000.0, (float) $income['amount'], 0.01);
+
+        // Selisih asli = Aktiva (+58.900.000) - Ekuitas (+4.900.000) = +54.000.000
+        $naturalDiff = (float) $preview['summary']['asset'] - ((float) $preview['summary']['liability'] + (float) $preview['summary']['equity']);
+        $this->assertEqualsWithDelta(54000000.0, $naturalDiff, 0.01);
+
+        // Simpan ke DB dan pastikan ConsolidationReportService menampilkan is_balanced = false (ADA SELISIH) tanpa skeleton rumus '='
+        app(TempImportService::class)->commitTempRecords('xtrans', $preview['records'], 'Xtrans Nov Temp');
+        $bsReport = app(ConsolidationReportService::class)->getConsolidatedBalanceSheet('2026-11-01', 'xtrans');
+        $this->assertFalse($bsReport['is_balanced']);
+        $this->assertTrue($bsReport['has_temp_data']);
+        $this->assertFalse($bsReport['assets']['items']->contains(fn ($item): bool => str_starts_with((string) $item->account_name, '=')));
+
+        @unlink($oaPath);
+        @unlink($briPath);
+        @unlink($kasKecilPath);
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

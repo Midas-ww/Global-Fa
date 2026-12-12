@@ -729,12 +729,18 @@ class ConsolidationReportService
             ->values()
             ->all();
 
-        // Jika unit bisnis spesifik dipilih dan tidak ada data resmi (hanya data manual atau belum ada data sama sekali)
-        if ($buCode && ! $hasOfficialData) {
-            // Ambil semua akun neraca unik yang pernah dicatat oleh unit bisnis ini (sebagai master template skeleton)
+        $hasFullTempBs = $hasTempData
+            && $records->contains('category', 'asset')
+            && $records->contains('category', 'liability')
+            && $records->contains('category', 'equity');
+
+        // Jika unit bisnis spesifik dipilih dan belum ada Neraca resmi/sementara penuh, tampilkan master template skeleton
+        if ($buCode && ! $hasOfficialData && ! $hasFullTempBs) {
+            // Ambil semua akun neraca unik yang pernah dicatat oleh unit bisnis ini (abaikan sel rumus lawas yang diawali '=')
             $skeletonAccountsQuery = GlobalFinancialRecord::query()
                 ->where('business_unit_code', $buCode)
-                ->where('report_type', 'balance_sheet');
+                ->where('report_type', 'balance_sheet')
+                ->where('account_name', 'not like', '=%');
 
             if ($entityCode) {
                 $skeletonAccountsQuery->where('entity_code', $entityCode);

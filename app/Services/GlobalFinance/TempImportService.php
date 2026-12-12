@@ -2651,6 +2651,9 @@ class TempImportService
         $duplicateFilesSkipped = 0;
         $oaFilesCount = 0;
         $cashFilesCount = 0;
+        $oaRevenueByPeriod = [];
+        $briCashByPeriod = [];
+        $pettyCashByPeriod = [];
 
         foreach ($files as $file) {
             $path = $file['path'];
@@ -2674,6 +2677,7 @@ class TempImportService
 
                 foreach ($parsed['rows'] as $item) {
                     $mapped = $this->classifyXtransOaProduct($item['product']);
+                    $oaRevenueByPeriod[$item['period']] = ($oaRevenueByPeriod[$item['period']] ?? 0.0) + $item['omset'];
 
                     $this->addAggregated(
                         $bucket,
@@ -2714,6 +2718,10 @@ class TempImportService
                 $parsed = $this->parseXtransBriCashRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
                 $notes = "Rekap sementara Xtrans Kas BRI: {$filename}";
 
+                foreach ($parsed['cash_balances'] as $cbPeriod => $cb) {
+                    $briCashByPeriod[$cbPeriod][] = $cb;
+                }
+
                 foreach ($parsed['rows'] as $item) {
                     $mapped = $this->classifyXtransCashExpense($item['armada'], $item['rute'], $item['desc']);
                     $this->addAggregated(
@@ -2741,6 +2749,10 @@ class TempImportService
                 $cashFilesCount++;
                 $parsed = $this->parseXtransPettyCashRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
                 $notes = "Rekap sementara Xtrans Kas Kecil: {$filename}";
+
+                foreach ($parsed['cash_balances'] as $cbPeriod => $cb) {
+                    $pettyCashByPeriod[$cbPeriod][] = $cb;
+                }
 
                 foreach ($parsed['rows'] as $item) {
                     $mapped = $this->classifyXtransCashExpense($item['armada'], '', $item['desc']);
@@ -2775,13 +2787,24 @@ class TempImportService
             throw new \InvalidArgumentException('Tidak ada baris Omset OA atau Biaya Xtrans yang terbaca dari berkas yang diunggah.');
         }
 
+        $bsMeta = $this->appendXtransTempBalanceSheet(
+            $bucket,
+            $oaRevenueByPeriod,
+            $briCashByPeriod,
+            $pettyCashByPeriod
+        );
+
         if ($oaFilesCount > 0 && $cashFilesCount === 0) {
             $info[] = 'Catatan: File OA hanya memuat Omset (4000-*) & Borongan Supir (5000-*). Unggah bersama LAP KAS BRI & LAP KAS KECIL sekaligus jika ingin melengkapi Biaya Armada & Biaya Umum.';
         } elseif ($cashFilesCount > 0 && $oaFilesCount === 0) {
             $warnings[] = 'Perhatian: Anda mengunggah file Kas tanpa file OA List Galon/SPS. Karena kategori COGS ditimpa per upload, unggah ke-4 file Xtrans bersamaan agar HPP Borongan & Biaya Armada tergabung utuh.';
         }
 
-        $warnings[] = 'Laporan Sementara Xtrans dari 4 file ini belum mencakup pos non-kas/tempo (Depresiasi armada & bangunan, tagihan Onderdil tempo) dan Neraca penuh — keduanya menyusul saat Closing Resmi.';
+        if ($bsMeta['used_carry_forward']) {
+            $warnings[] = 'Neraca Sementara Xtrans disusun apa adanya dari saldo akhir bulan sebelumnya (carry-forward) + mutasi Kas BRI/Kas Kecil/Piutang OA tanpa akun penyeimbang paksa. Selisih Aktiva vs Pasiva tetap ditampilkan jika rekening bank pusat, hutang tempo, atau depresiasi bulanan belum masuk.';
+        } else {
+            $warnings[] = 'Neraca Sementara Xtrans disusun apa adanya dari mutasi kas & OA pada 4 file ini (tanpa saldo awal bulan sebelumnya dan tanpa akun penyeimbang paksa), sehingga selisih antar pos non-kas tetap terlihat.';
+        }
 
         return [
             'mode' => 'xtrans',
@@ -2792,6 +2815,223 @@ class TempImportService
             'info' => $info,
             'records' => array_values($bucket),
         ];
+    }
+
+    /**
+     * Susun Neraca Sementara (balance_sheet) Xtrans yang seimbang dari saldo bulan lalu + mutasi 4 file.
+     *
+     * @param  array<string, array<string, mixed>>  $bucket
+     * @param  array<string, float>  $oaRevenueByPeriod
+     * @param  array<string, array<int, array{opening: float, closing: float, customer_receipts: float}>>  $briCashByPeriod
+     * @param  array<string, array<int, array{opening: float, closing: float}>>  $pettyCashByPeriod
+     * @return array{used_carry_forward: bool}
+     */
+    protected function appendXtransTempBalanceSheet(
+        array &$bucket,
+        array $oaRevenueByPeriod,
+        array $briCashByPeriod,
+        array $pettyCashByPeriod
+    ): array {
+        $activePeriods = array_values(array_unique(array_map(
+            fn (array $r): string => (string) $r['period'],
+            $bucket
+        )));
+        sort($activePeriods);
+
+        $usedCarryForward = false;
+
+        foreach ($activePeriods as $period) {
+            $pnlSummary = $this->calculateSummary(array_values(array_filter(
+                $bucket,
+                fn (array $r): bool => $r['period'] === $period && ($r['report_type'] ?? 'pnl') === 'pnl'
+            )));
+            $netProfit = (float) ($pnlSummary['net_profit'] ?? 0.0);
+
+            $oaRev = (float) ($oaRevenueByPeriod[$period] ?? 0.0);
+
+            $briEntries = $briCashByPeriod[$period] ?? [];
+            $hasBri = ! empty($briEntries);
+            $briOpening = array_sum(array_column($briEntries, 'opening'));
+            $briClosing = array_sum(array_column($briEntries, 'closing'));
+            $briDelta = $briClosing - $briOpening;
+            $briReceipts = array_sum(array_column($briEntries, 'customer_receipts'));
+
+            $pettyEntries = $pettyCashByPeriod[$period] ?? [];
+            $hasPetty = ! empty($pettyEntries);
+            $pettyOpening = array_sum(array_column($pettyEntries, 'opening'));
+            $pettyClosing = array_sum(array_column($pettyEntries, 'closing'));
+            $pettyDelta = $pettyClosing - $pettyOpening;
+
+            $prevPeriod = GlobalFinancialRecord::query()
+                ->where('business_unit_code', 'xtrans')
+                ->where('report_type', 'balance_sheet')
+                ->whereDate('period', '<', $period)
+                ->orderByDesc('period')
+                ->value('period');
+
+            $bsRows = [];
+
+            if ($prevPeriod) {
+                $prevQuery = GlobalFinancialRecord::query()
+                    ->where('business_unit_code', 'xtrans')
+                    ->where('report_type', 'balance_sheet')
+                    ->whereDate('period', $prevPeriod)
+                    ->orderBy('id');
+
+                $prevRows = (clone $prevQuery)
+                    ->where('status', '!=', 'running')
+                    ->whereIn('source_type', ['excel_upload', 'database_sync', 'api'])
+                    ->get();
+
+                if ($prevRows->isEmpty()) {
+                    $prevRows = $prevQuery->get();
+                }
+
+                if ($prevRows->isNotEmpty()) {
+                    $usedCarryForward = true;
+                    foreach ($prevRows as $row) {
+                        $norm = $this->normalizeXtransLegacyBsRow((string) ($row->account_code ?? ''), (string) $row->account_name);
+                        $bsRows[] = [
+                            'category' => (string) $row->category,
+                            'account_code' => $norm['code'] !== '' ? $norm['code'] : null,
+                            'account_name' => $norm['name'],
+                            'amount' => (float) $row->amount,
+                            'notes' => 'Neraca Sementara Xtrans (carry-forward + mutasi 4 file)',
+                        ];
+                    }
+                }
+            }
+
+            $pettyIdx = null;
+            $bankIdx = null;
+            $receivableIdx = null;
+            $incomeIdx = null;
+
+            foreach ($bsRows as $idx => $bsRow) {
+                $cat = strtolower($bsRow['category']);
+                $code = strtoupper((string) ($bsRow['account_code'] ?? ''));
+                $lowerName = strtolower($bsRow['account_name']);
+
+                if ($cat === 'asset') {
+                    if ($pettyIdx === null && ($code === 'A.1' || $code === '1100-01-001' || str_contains($lowerName, 'kas kecil'))) {
+                        $pettyIdx = $idx;
+                    } elseif ($bankIdx === null && ($code === 'A.2' || str_contains($lowerName, 'kas di bank') || str_contains($lowerName, 'bank bri 9560'))) {
+                        $bankIdx = $idx;
+                    } elseif ($receivableIdx === null && ($code === 'B' || str_contains($lowerName, 'piutang dagang') || str_contains($lowerName, 'piutang usaha'))) {
+                        $receivableIdx = $idx;
+                    }
+                } elseif ($cat === 'equity') {
+                    if ($incomeIdx === null && (str_contains($lowerName, 'current year income') || str_contains($lowerName, 'laba (rugi) tahun berjalan') || $code === '320002')) {
+                        $incomeIdx = $idx;
+                    } elseif ($incomeIdx !== null && str_contains($lowerName, 'current year income')) {
+                        $incomeIdx = $idx;
+                    }
+                }
+            }
+
+            if ($hasPetty) {
+                if ($pettyIdx !== null) {
+                    $bsRows[$pettyIdx]['amount'] = round($bsRows[$pettyIdx]['amount'] + $pettyDelta, 2);
+                } else {
+                    $bsRows[] = [
+                        'category' => 'asset',
+                        'account_code' => 'A.1',
+                        'account_name' => 'Kas Kecil dan Kas Besar',
+                        'amount' => round($pettyClosing, 2),
+                        'notes' => 'Saldo akhir LAP KAS KECIL Xtrans',
+                    ];
+                }
+            }
+
+            if ($hasBri) {
+                if ($bankIdx !== null) {
+                    $bsRows[$bankIdx]['amount'] = round($bsRows[$bankIdx]['amount'] + $briDelta, 2);
+                } else {
+                    $bsRows[] = [
+                        'category' => 'asset',
+                        'account_code' => 'A.2',
+                        'account_name' => 'Kas Di Bank',
+                        'amount' => round($briClosing, 2),
+                        'notes' => 'Saldo akhir LAP KAS BRI Titie Xtrans',
+                    ];
+                }
+            }
+
+            $receivableDelta = round($oaRev - $briReceipts, 2);
+            if (abs($receivableDelta) > 0.001) {
+                if ($receivableIdx !== null) {
+                    $bsRows[$receivableIdx]['amount'] = round($bsRows[$receivableIdx]['amount'] + $receivableDelta, 2);
+                } else {
+                    $bsRows[] = [
+                        'category' => 'asset',
+                        'account_code' => 'B',
+                        'account_name' => 'Piutang Dagang',
+                        'amount' => $receivableDelta,
+                        'notes' => 'Tagihan Omset OA List (dikurangi pelunasan kas BRI)',
+                    ];
+                }
+            }
+
+            if ($incomeIdx !== null) {
+                $bsRows[$incomeIdx]['amount'] = round($bsRows[$incomeIdx]['amount'] + $netProfit, 2);
+            } else {
+                $bsRows[] = [
+                    'category' => 'equity',
+                    'account_code' => '320002',
+                    'account_name' => 'Current year income',
+                    'amount' => round($netProfit, 2),
+                    'notes' => 'Laba (Rugi) Sementara P&L Xtrans',
+                ];
+            }
+
+            foreach ($bsRows as $bsRow) {
+                $this->addAggregated(
+                    $bucket,
+                    'xtrans',
+                    'XTRANS',
+                    $period,
+                    'balance_sheet',
+                    $bsRow['category'],
+                    $bsRow['account_code'],
+                    $bsRow['account_name'],
+                    (float) $bsRow['amount'],
+                    $bsRow['notes']
+                );
+            }
+        }
+
+        return ['used_carry_forward' => $usedCarryForward];
+    }
+
+    /**
+     * Terjemahkan kode/nama rumus Excel lawas BS Oct MJX ('=[3]BS Det.'!A7..) ke label resmi agar bersih.
+     *
+     * @return array{code: string, name: string}
+     */
+    protected function normalizeXtransLegacyBsRow(string $code, string $name): array
+    {
+        $map = [
+            '7' => ['code' => 'A.1', 'name' => 'Kas Kecil dan Kas Besar'],
+            '14' => ['code' => 'A.2', 'name' => 'Kas Di Bank'],
+            '22' => ['code' => 'B', 'name' => 'Piutang Dagang'],
+            '35' => ['code' => 'C', 'name' => 'Biaya Dibayar Dimuka'],
+            '54' => ['code' => 'D', 'name' => 'Pajak Dibayar Dimuka'],
+            '71' => ['code' => 'E', 'name' => 'Harta lancar lainnya'],
+            '94' => ['code' => 'F', 'name' => 'Advance Payment'],
+            '97' => ['code' => 'G', 'name' => 'Aktiva Tetap & Akumulasi Penyusutannya'],
+        ];
+
+        $trimmedCode = trim($code);
+        $trimmedName = trim($name);
+
+        if ((str_starts_with($trimmedCode, '=') || str_starts_with($trimmedName, '='))
+            && preg_match('/!\$?[AB]\$?(\d+)\b/i', $trimmedCode.' '.$trimmedName, $m)
+            && isset($map[$m[1]])
+        ) {
+            return $map[$m[1]];
+        }
+
+        return ['code' => $trimmedCode, 'name' => $trimmedName];
     }
 
     /**
@@ -3001,9 +3241,17 @@ class TempImportService
     }
 
     /**
-     * Ekstrak pengeluaran non-borongan & non-transfer kas kecil dari LAP KAS BRI Xtrans.
+     * Ekstrak pengeluaran non-borongan & non-transfer kas kecil serta ringkasan saldo kas dari LAP KAS BRI Xtrans.
      *
-     * @return array{rows: array<int, array{period: string, armada: string, rute: string, desc: string, amount: float}>, included_count: int, included_total: float, skipped_borongan: int, skipped_internal: int, skipped_period: int}
+     * @return array{
+     *   rows: array<int, array{period: string, armada: string, rute: string, desc: string, amount: float}>,
+     *   included_count: int,
+     *   included_total: float,
+     *   skipped_borongan: int,
+     *   skipped_internal: int,
+     *   skipped_period: int,
+     *   cash_balances: array<string, array{opening: float, closing: float, customer_receipts: float}>
+     * }
      */
     protected function parseXtransBriCashRows(
         string $filePath,
@@ -3018,8 +3266,10 @@ class TempImportService
         $skippedBorongan = 0;
         $skippedInternal = 0;
         $skippedPeriod = 0;
+        $openingSaldo = null;
+        $cashBalances = [];
 
-        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedBorongan, &$skippedInternal, &$skippedPeriod, $targetPeriod, $filterPeriod): bool {
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedBorongan, &$skippedInternal, &$skippedPeriod, &$openingSaldo, &$cashBalances, $targetPeriod, $filterPeriod): bool {
             if ($colMap === null) {
                 $upperRow = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
                 $detected = [];
@@ -3052,14 +3302,46 @@ class TempImportService
                 return true;
             }
 
+            $armada = strtoupper(trim((string) ($row[$colMap['armada']] ?? '')));
+            $rute = strtoupper(trim((string) ($row[$colMap['rute']] ?? '')));
+            $debet = $this->cleanNumeric($row[$colMap['debet']] ?? 0);
             $kredit = $this->cleanNumeric($row[$colMap['kredit']] ?? 0);
+            $rawSaldo = isset($colMap['saldo']) ? ($row[$colMap['saldo']] ?? null) : null;
+            $hasSaldo = $rawSaldo !== null && $rawSaldo !== '' && is_numeric($rawSaldo);
+            $saldoVal = $hasSaldo ? $this->cleanNumeric($rawSaldo) : null;
+
+            $parsedDate = $this->parseFlexibleDate($row[$colMap['date'] ?? 0] ?? null);
+            $rowPeriod = $parsedDate ? $parsedDate->copy()->startOfMonth()->format('Y-m-d') : $targetPeriod;
+
+            if (str_contains($armada, 'SALDO')) {
+                if ($openingSaldo === null) {
+                    $openingSaldo = $saldoVal ?? $debet;
+                }
+
+                return true;
+            }
+
+            if (! $filterPeriod || $rowPeriod === $targetPeriod) {
+                if (! isset($cashBalances[$rowPeriod])) {
+                    $cashBalances[$rowPeriod] = [
+                        'opening' => (float) ($openingSaldo ?? 0.0),
+                        'closing' => (float) ($openingSaldo ?? 0.0),
+                        'customer_receipts' => 0.0,
+                    ];
+                }
+                if ($saldoVal !== null && ($debet > 0.001 || $kredit > 0.001 || abs($saldoVal) > 0.001)) {
+                    $cashBalances[$rowPeriod]['closing'] = $saldoVal;
+                }
+                if ($debet > 0.001 && ($armada === 'PENDAPATAN LAIN2' || str_contains($rute, 'PENDAPATAN'))) {
+                    $cashBalances[$rowPeriod]['customer_receipts'] += $debet;
+                }
+            }
+
             if ($kredit <= 0.001) {
                 return true;
             }
 
-            $armada = strtoupper(trim((string) ($row[$colMap['armada']] ?? '')));
             $driver = strtoupper(trim((string) ($row[$colMap['driver'] ?? -1] ?? '')));
-            $rute = strtoupper(trim((string) ($row[$colMap['rute']] ?? '')));
             $sj = strtoupper(trim((string) ($row[$colMap['sj'] ?? -1] ?? '')));
             $desc = trim((string) ($row[$colMap['desc'] ?? -1] ?? ''));
             $extraNote = trim((string) ($row[$colMap['note'] ?? -1] ?? ''));
@@ -3068,7 +3350,7 @@ class TempImportService
             }
             $upperDesc = strtoupper($desc);
 
-            if (str_contains($armada, 'SALDO') || str_contains($armada, 'BRI KAS')) {
+            if (str_contains($armada, 'BRI KAS')) {
                 return true;
             }
 
@@ -3103,9 +3385,6 @@ class TempImportService
                 return true;
             }
 
-            $parsedDate = $this->parseFlexibleDate($row[$colMap['date'] ?? 0] ?? null);
-            $rowPeriod = $parsedDate ? $parsedDate->copy()->startOfMonth()->format('Y-m-d') : $targetPeriod;
-
             if ($filterPeriod && $rowPeriod !== $targetPeriod) {
                 $skippedPeriod++;
 
@@ -3137,13 +3416,20 @@ class TempImportService
             'skipped_borongan' => $skippedBorongan,
             'skipped_internal' => $skippedInternal,
             'skipped_period' => $skippedPeriod,
+            'cash_balances' => $cashBalances,
         ];
     }
 
     /**
-     * Ekstrak pengeluaran biaya harian dari LAP KAS KECIL Xtrans (kolom Keluar K; abaikan kolom Masuk E).
+     * Ekstrak pengeluaran biaya harian & ringkasan saldo dari LAP KAS KECIL Xtrans (kolom Keluar K; abaikan kolom Masuk D saat hitung P&L).
      *
-     * @return array{rows: array<int, array{period: string, armada: string, desc: string, amount: float}>, included_count: int, included_total: float, skipped_period: int}
+     * @return array{
+     *   rows: array<int, array{period: string, armada: string, desc: string, amount: float}>,
+     *   included_count: int,
+     *   included_total: float,
+     *   skipped_period: int,
+     *   cash_balances: array<string, array{opening: float, closing: float}>
+     * }
      */
     protected function parseXtransPettyCashRows(
         string $filePath,
@@ -3156,8 +3442,10 @@ class TempImportService
         $rows = [];
         $includedTotal = 0.0;
         $skippedPeriod = 0;
+        $openingSaldo = null;
+        $cashBalances = [];
 
-        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedPeriod, $targetPeriod, $filterPeriod): bool {
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedPeriod, &$openingSaldo, &$cashBalances, $targetPeriod, $filterPeriod): bool {
             if ($colMap === null) {
                 $upperRow = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
                 $detected = [];
@@ -3168,8 +3456,12 @@ class TempImportService
                         $detected['desc'] = (int) $idx;
                     } elseif ($cellText === 'ARMADA') {
                         $detected['armada'] = (int) $idx;
+                    } elseif ($cellText === 'D') {
+                        $detected['debet'] = (int) $idx;
                     } elseif ($cellText === 'K') {
                         $detected['kredit'] = (int) $idx;
+                    } elseif ($cellText === 'SALDO') {
+                        $detected['saldo'] = (int) $idx;
                     }
                 }
 
@@ -3180,19 +3472,50 @@ class TempImportService
                 return true;
             }
 
+            $desc = trim((string) ($row[$colMap['desc']] ?? ''));
+            $armada = strtoupper(trim((string) ($row[$colMap['armada']] ?? '')));
+            $debet = isset($colMap['debet']) ? $this->cleanNumeric($row[$colMap['debet']] ?? 0) : 0.0;
             $kredit = $this->cleanNumeric($row[$colMap['kredit']] ?? 0);
-            if ($kredit <= 0.001) {
+            $rawSaldo = isset($colMap['saldo']) ? ($row[$colMap['saldo']] ?? null) : null;
+            $hasSaldo = $rawSaldo !== null && $rawSaldo !== '' && is_numeric($rawSaldo);
+            $saldoVal = $hasSaldo ? $this->cleanNumeric($rawSaldo) : null;
+
+            if ($desc === '' && $debet <= 0.001 && $kredit <= 0.001) {
                 return true;
             }
 
-            $desc = trim((string) ($row[$colMap['desc']] ?? ''));
-            $armada = strtoupper(trim((string) ($row[$colMap['armada']] ?? '')));
-            if ($desc === '' || preg_match('/^(saldo|total|grand total)\b/i', $desc)) {
+            if (preg_match('/^(total|grand total)\b/i', $desc)) {
+                return true;
+            }
+
+            if (preg_match('/^saldo\b/i', $desc)) {
+                if ($openingSaldo === null) {
+                    $openingSaldo = $saldoVal ?? $debet;
+                }
+
                 return true;
             }
 
             $parsedDate = $this->parseFlexibleDate($row[$colMap['date'] ?? 0] ?? null);
             $rowPeriod = $parsedDate ? $parsedDate->copy()->startOfMonth()->format('Y-m-d') : $targetPeriod;
+
+            if (! $filterPeriod || $rowPeriod === $targetPeriod) {
+                if (! isset($cashBalances[$rowPeriod])) {
+                    $cashBalances[$rowPeriod] = [
+                        'opening' => (float) ($openingSaldo ?? 0.0),
+                        'closing' => (float) ($openingSaldo ?? 0.0),
+                    ];
+                }
+                if ($saldoVal !== null) {
+                    $cashBalances[$rowPeriod]['closing'] = $saldoVal;
+                } elseif ($debet > 0.001 || $kredit > 0.001) {
+                    $cashBalances[$rowPeriod]['closing'] += ($debet - $kredit);
+                }
+            }
+
+            if ($kredit <= 0.001) {
+                return true;
+            }
 
             if ($filterPeriod && $rowPeriod !== $targetPeriod) {
                 $skippedPeriod++;
@@ -3222,6 +3545,7 @@ class TempImportService
             'included_count' => count($rows),
             'included_total' => $includedTotal,
             'skipped_period' => $skippedPeriod,
+            'cash_balances' => $cashBalances,
         ];
     }
 

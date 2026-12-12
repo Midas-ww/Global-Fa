@@ -998,6 +998,9 @@ function renderTempPreview(preview) {
     document.getElementById('previewMetaText').innerText = `Unit: ${preview.business_unit_code.toUpperCase()} • ${filesLabel}`;
 
     const s = preview.summary || {};
+    const hasBsSummary = Math.abs(s.asset || 0) > 0.01 || Math.abs(s.liability || 0) > 0.01 || Math.abs(s.equity || 0) > 0.01;
+    const bsPasiva = (s.liability || 0) + (s.equity || 0);
+    const bsDiff = Math.abs((s.asset || 0) - bsPasiva);
     document.getElementById('previewKpiCards').innerHTML = `
         <div class="p-3.5 rounded-xl bg-[#faf8f0] border border-[#e9e5d6]">
             <span class="text-[10px] font-bold uppercase text-slate-400">Pendapatan</span>
@@ -1015,6 +1018,23 @@ function renderTempPreview(preview) {
             <span class="text-[10px] font-bold uppercase text-[#713f12]">Estimasi Laba Bersih</span>
             <div class="text-sm font-black font-mono text-[#713f12] mt-1">${formatRp(s.net_profit)}</div>
         </div>
+        ${hasBsSummary ? `
+        <div class="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+            <span class="text-[10px] font-bold uppercase text-emerald-700">Total Aktiva (Neraca)</span>
+            <div class="text-sm font-black font-mono text-emerald-950 mt-1">${formatRp(s.asset)}</div>
+        </div>
+        <div class="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+            <span class="text-[10px] font-bold uppercase text-emerald-700">Total Kewajiban</span>
+            <div class="text-sm font-black font-mono text-emerald-950 mt-1">${formatRp(s.liability)}</div>
+        </div>
+        <div class="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+            <span class="text-[10px] font-bold uppercase text-emerald-700">Total Ekuitas</span>
+            <div class="text-sm font-black font-mono text-emerald-950 mt-1">${formatRp(s.equity)}</div>
+        </div>
+        <div class="p-3.5 rounded-xl ${bsDiff < 10 ? 'bg-emerald-50 border-emerald-300' : 'bg-amber-50 border-amber-300'} border">
+            <span class="text-[10px] font-bold uppercase ${bsDiff < 10 ? 'text-emerald-700' : 'text-amber-700'}">Status Neraca</span>
+            <div class="text-sm font-black font-mono ${bsDiff < 10 ? 'text-emerald-900' : 'text-amber-900'} mt-1">${bsDiff < 10 ? 'SEIMBANG (Selisih Rp 0)' : 'Selisih ' + formatRp((s.asset || 0) - bsPasiva)}</div>
+        </div>` : ''}
     `;
 
     const msgBox = document.getElementById('previewMessagesBox');
