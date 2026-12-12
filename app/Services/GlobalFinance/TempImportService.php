@@ -69,7 +69,7 @@ class TempImportService
                 'subtitle' => 'KAS BESAR HO MOHALA BAKERY.xlsx (+ Mutasi Bank Mba Vio menyusul)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
-            ],  
+            ],
             'sangria' => [
                 'code' => 'sangria',
                 'business_unit_code' => 'sangria',
@@ -3044,9 +3044,8 @@ class TempImportService
                 }
 
                 if (isset($detected['armada'], $detected['rute'], $detected['debet'])) {
-                    $detected['kredit'] = isset($detected['saldo']) && $detected['saldo'] > $detected['debet'] + 1
-                        ? $detected['debet'] + 1
-                        : $detected['debet'] + 1;
+                    $detected['kredit'] = $detected['debet'] + 1;
+                    $detected['note'] = ($detected['saldo'] ?? ($detected['debet'] + 2)) + 1;
                     $colMap = $detected;
                 }
 
@@ -3063,6 +3062,10 @@ class TempImportService
             $rute = strtoupper(trim((string) ($row[$colMap['rute']] ?? '')));
             $sj = strtoupper(trim((string) ($row[$colMap['sj'] ?? -1] ?? '')));
             $desc = trim((string) ($row[$colMap['desc'] ?? -1] ?? ''));
+            $extraNote = trim((string) ($row[$colMap['note'] ?? -1] ?? ''));
+            if ($extraNote !== '' && ! is_numeric($extraNote) && ! str_starts_with($extraNote, '=')) {
+                $desc = trim($desc.' '.$extraNote);
+            }
             $upperDesc = strtoupper($desc);
 
             if (str_contains($armada, 'SALDO') || str_contains($armada, 'BRI KAS')) {
@@ -3252,51 +3255,55 @@ class TempImportService
         if (str_contains($text, 'STNK') || str_contains($text, 'SKRB') || str_contains($text, 'KIR ')) {
             return ['category' => 'cogs', 'account_code' => '5000-017', 'account_name' => 'COGS - Pengurusan adm Kendaraan (STNK dll)'];
         }
-        if (str_contains($text, 'PPH') || str_contains($text, 'PAJAK') || str_contains($text, 'SLF') || str_contains($text, 'PBG') || str_contains($text, 'MATERAI')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-019', 'account_name' => 'Biaya Pajak'];
-        }
-        if (str_contains($text, 'BPJS')) {
-            return ['category' => 'opex', 'account_code' => '6000-01-002', 'account_name' => 'Biaya BPJS Ditanggung perusahaan'];
-        }
-        if (str_contains($text, 'GAJI') || str_contains($text, 'UPAH')) {
-            return ['category' => 'opex', 'account_code' => '6000-01-001', 'account_name' => 'Biaya Gaji'];
-        }
-        if (str_contains($text, 'THR')) {
-            return ['category' => 'opex', 'account_code' => '6000-01-003', 'account_name' => 'Biaya THR'];
-        }
-        if (str_contains($text, 'ASS') || str_contains($text, 'ASURANSI')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-007', 'account_name' => 'Biaya Asuransi'];
-        }
-        if (str_contains($text, 'GPS')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-008', 'account_name' => 'Biaya GPS'];
-        }
-        if (str_contains($text, 'SEWA')) {
-            if (str_contains($text, 'GARASI') || str_contains($text, 'GUDANG') || str_contains($text, 'LAHAN')) {
-                return ['category' => 'opex', 'account_code' => '6000-02-001', 'account_name' => 'Biaya Sewa Garasi'];
-            }
 
-            return ['category' => 'opex', 'account_code' => '6000-02-011', 'account_name' => 'Biaya Sewa Mobil'];
-        }
-        if (str_contains($text, 'PLN') || str_contains($text, 'LISTRIK') || str_contains($text, 'PDAM')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-005', 'account_name' => 'Biaya Listrik & Air'];
-        }
-        if (str_contains($text, 'ABONEMEN')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-012', 'account_name' => 'Biaya Abonemen'];
-        }
-        if (str_contains($text, 'TLKM') || str_contains($text, 'INTERNET') || str_contains($text, 'INTRNT') || str_contains($text, 'WIFI') || str_contains($text, 'TELEPON') || str_contains($text, 'TELPON') || str_contains($text, 'PULSA') || str_contains($text, 'QUOTA') || str_contains($text, 'BRIVA')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-004', 'account_name' => 'Biaya Internet, Telepon & Kabel'];
-        }
-        if (str_contains($text, 'ATK') || str_contains($text, 'FOTOCOPY')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-015', 'account_name' => 'Perlengkapan dan alat tulis kantor'];
-        }
-        if (str_contains($text, 'JAGA') && (str_contains($text, 'MALAM') || str_contains($text, 'MALM'))) {
-            return ['category' => 'opex', 'account_code' => '6000-02-009', 'account_name' => 'Biaya Keamanan'];
-        }
-        if (str_contains($text, 'PAKET') && ! str_contains($text, 'INTRNT') && ! str_contains($text, 'INTERNET')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-017', 'account_name' => 'Biaya Kurir & Pengiriman'];
-        }
-        if (str_contains($text, 'SAPU') || str_contains($text, 'DAPUR') || str_contains($text, 'BI RT')) {
-            return ['category' => 'opex', 'account_code' => '6000-02-013', 'account_name' => 'Biaya Keperluan & Perlengkapan Dapur'];
+        // Aturan OPEX kantor hanya dijalankan jika baris bukan biaya operasional armada berplat/BIAYA ARMADA
+        if (! $hasTruckPlate || $isGeneral) {
+            if (str_contains($text, 'PPH') || str_contains($text, 'PAJAK') || str_contains($text, 'SLF') || str_contains($text, 'PBG') || str_contains($text, 'MATERAI')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-019', 'account_name' => 'Biaya Pajak'];
+            }
+            if (str_contains($text, 'BPJS')) {
+                return ['category' => 'opex', 'account_code' => '6000-01-002', 'account_name' => 'Biaya BPJS Ditanggung perusahaan'];
+            }
+            if (str_contains($text, 'GAJI') || str_contains($text, 'UPAH')) {
+                return ['category' => 'opex', 'account_code' => '6000-01-001', 'account_name' => 'Biaya Gaji'];
+            }
+            if (str_contains($text, 'THR')) {
+                return ['category' => 'opex', 'account_code' => '6000-01-003', 'account_name' => 'Biaya THR'];
+            }
+            if (str_contains($text, 'ASURANSI') || preg_match('/(?:UMUM|\b)ASS\d*\b/', $text) || str_contains($text, 'UMUMASS')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-007', 'account_name' => 'Biaya Asuransi'];
+            }
+            if (str_contains($text, 'GPS')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-008', 'account_name' => 'Biaya GPS'];
+            }
+            if (str_contains($text, 'SEWA')) {
+                if (str_contains($text, 'GARASI') || str_contains($text, 'GUDANG') || str_contains($text, 'LAHAN')) {
+                    return ['category' => 'opex', 'account_code' => '6000-02-001', 'account_name' => 'Biaya Sewa Garasi'];
+                }
+
+                return ['category' => 'opex', 'account_code' => '6000-02-011', 'account_name' => 'Biaya Sewa Mobil'];
+            }
+            if (preg_match('/(\bPLN\b|PLN-PRA|LISTRIK|PDAM)/', $text)) {
+                return ['category' => 'opex', 'account_code' => '6000-02-005', 'account_name' => 'Biaya Listrik & Air'];
+            }
+            if (str_contains($text, 'ABONEMEN')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-012', 'account_name' => 'Biaya Abonemen'];
+            }
+            if (str_contains($text, 'TLKM') || str_contains($text, 'INTERNET') || str_contains($text, 'INTRNT') || str_contains($text, 'WIFI') || str_contains($text, 'TELEPON') || str_contains($text, 'TELPON') || str_contains($text, 'PULSA') || str_contains($text, 'QUOTA') || str_contains($text, 'BRIVA')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-004', 'account_name' => 'Biaya Internet, Telepon & Kabel'];
+            }
+            if (preg_match('/(\bATK\b|TAG ATK|FOTOCOPY)/', $text)) {
+                return ['category' => 'opex', 'account_code' => '6000-02-015', 'account_name' => 'Perlengkapan dan alat tulis kantor'];
+            }
+            if (str_contains($text, 'JAGA') && (str_contains($text, 'MALAM') || str_contains($text, 'MALM'))) {
+                return ['category' => 'opex', 'account_code' => '6000-02-009', 'account_name' => 'Biaya Keamanan'];
+            }
+            if (str_contains($text, 'PAKET') && ! str_contains($text, 'INTRNT') && ! str_contains($text, 'INTERNET')) {
+                return ['category' => 'opex', 'account_code' => '6000-02-017', 'account_name' => 'Biaya Kurir & Pengiriman'];
+            }
+            if (preg_match('/(\bSAPU\b|DAPUR|\bBI RT\b)/', $text)) {
+                return ['category' => 'opex', 'account_code' => '6000-02-013', 'account_name' => 'Biaya Keperluan & Perlengkapan Dapur'];
+            }
         }
         if (str_contains($text, 'SOLAR') || str_contains($text, 'BBM') || str_contains($text, 'SPBU')) {
             if ($isGeneral && ! $hasTruckPlate) {
@@ -3317,10 +3324,10 @@ class TempImportService
         if (str_contains($text, 'BRMLM') || str_contains($text, 'BERMALAM') || str_contains($text, 'PARKIR') || str_contains($text, 'PARKR')) {
             return ['category' => 'cogs', 'account_code' => '5000-014', 'account_name' => 'COGS - Parkir & Bermalam'];
         }
-        if (str_contains($text, 'PLAT B')) {
+        if (str_contains($text, 'PLAT B') || (preg_match('/^B\s*\d{3,4}/', $uArm) && str_contains($text, 'PNDPTN'))) {
             return ['category' => 'cogs', 'account_code' => '5000-012', 'account_name' => 'COGS - Transfer ke Plat B'];
         }
-        if (preg_match('/(ONDERDIL|BAUT|\bBAN\b|TMBL|TAMBAL|BEARING|FILTER|FLTR|SLNG|SELANG|\bOLI\b|DYNAMO|DINAMO|LAMPU|WIPER|RADIATOR|SIEL|SEAL|KRUK|CAT|SIKAFLEX)/', $text)) {
+        if (preg_match('/(ONDERDIL|BAUT|\bBAN\b|TMBL|TAMBAL|BEARING|FILTER|FLTR|SLNG|SELANG|\bOLI\b|DYNAMO|DINAMO|LAMPU|WIPER|RADIATOR|SIEL|SEAL|KRUK|KOPLING|KPLNG|LAGHR|LGHR|KMPS|PERNO|TROLLR|CAT|SIKAFLEX)/', $text)) {
             return ['category' => 'cogs', 'account_code' => '5000-700', 'account_name' => 'COGS - Biaya Onderdil'];
         }
         if ($hasTruckPlate) {
