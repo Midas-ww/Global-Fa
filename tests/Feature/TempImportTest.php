@@ -1737,6 +1737,130 @@ class TempImportTest extends TestCase
         @unlink($kasKecilPath);
     }
 
+    public function test_xtrans_temp_import_merges_extra_bank_mutation_workbook_without_double_counting(): void
+    {
+        $prevRows = [
+            ['asset', 'A.1', 'Kas Kecil dan Kas Besar', 366177.0],
+            ['asset', 'A.2', 'Kas Di Bank', 753398183.10],
+            ['asset', 'B', 'Piutang Dagang', 5476614885.70],
+            ['asset', 'E', 'Harta lancar lainnya', 3287825124.39],
+            ['asset', 'G', 'Aktiva Tetap & Akumulasi Penyusutannya', 62605748635.52],
+            ['liability', 'H', 'Hutang Dagang', 4395188765.07],
+            ['liability', 'K', 'Hutang Jangka Panjang', 11350572397.71],
+            ['equity', 'M', 'Retained earning & Adj', 57789243524.39],
+            ['equity', null, 'Current year income', -1411051681.46],
+        ];
+
+        foreach ($prevRows as [$cat, $code, $name, $amount]) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => 'xtrans',
+                'entity_code' => 'XTRANS',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'category' => $cat,
+                'account_code' => $code,
+                'account_name' => $name,
+                'amount' => $amount,
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]);
+        }
+
+        $oaPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $master = $ss->getActiveSheet();
+            $master->setTitle('Master Data');
+            $master->fromArray(
+                ['No', 'Nama Produk', 'No. Pol', 'Driver', 'Srt Jln', 'Tgl', 'NO CO.', 'Tujuan', 'Varian', 'O A', 'Total', 'BORONGAN'],
+                null,
+                'A5'
+            );
+            $master->fromArray([1, 'GALLON AQUA', 'G 8940 OA', 'NGADIMAN', '5072', 46328, '220', 'WNSKJN', 1008, 1700, 10000000, 4000000], null, 'A6');
+        }, 'OA List ExtraBank.xlsx');
+
+        $briPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'PT. MEKAR JAYA X-TRANS JAYA');
+            $nov->setCellValue('A2', 'LAPORAN KAS BRI');
+            $nov->fromArray(['Tanggal', 'ARMADA', 'DRIVER', 'RUTE', 'SJ', 'Tanggal', 'Transaksi', 'Transaksi', 'Debet', 0, 'SALDO'], null, 'A5');
+            $nov->fromArray([46327, "SALDO OKT '26", "SALDO OKT '26", "SALDO OKT '26", '', 46327, 'Saldo Awal', 'Saldo Awal', 60000000, 0, 60000000], null, 'A6');
+            // Dropping masuk 50 jt + pelunasan customer 2 jt - biaya 1 jt -> delta BRI 9560 = +51 jt
+            $nov->fromArray([46328, 'BRI KAS', 'BRI KAS', 'BRI KAS', '', 46328, 'DROPPING PUSAT', '', 50000000, 0, 110000000], null, 'A7');
+            $nov->fromArray([46328, 'PENDAPATAN LAIN2', 'PENDAPATAN LAIN2', 'PENDAPATAN LAIN2', '', 46328, 'PELUNASAN CUSTOMER', '', 2000000, 0, 112000000], null, 'A8');
+            $nov->fromArray([46329, 'BIAYA UMUM', 'BIAYA UMUM', 'BIAYA UMUM', '', 46329, 'BIAYA UMUMGAJIADMXTRANSVIAHO', '', 0, 1000000, 111000000], null, 'A9');
+        }, 'LAP KAS BRI ExtraBank.xlsx');
+
+        $kasKecilPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'CV. MEKAR JAYA X-TRANS');
+            $nov->setCellValue('A2', 'LAPORAN KAS KECIL');
+            $nov->fromArray(['TANGGAL ', 'KETERANGAN', 'ARMADA', 'DRIVER', 'D', 'K', 'SALDO'], null, 'A6');
+            $nov->fromArray([46327, "SALDO KAS KECIL BULAN OKT '26", 'BRI', 'XTRANS', 366177, 0, 366177], null, 'A7');
+            $nov->fromArray([46328, 'TAMBAL BAN', 'G 8291 OA', 'YUNIAR', 0, 100000, 266177], null, 'A8');
+        }, 'LAP KAS KECIL ExtraBank.xlsx');
+
+        $extraBankPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $mb = $ss->getActiveSheet();
+            $mb->setTitle('MUTASI BANK');
+            $mb->fromArray([
+                'Tanggal', 'Rekening', 'Kode Akun Bank', 'Uraian Rekening Koran (Asli Bank)',
+                'Uang Masuk (Kredit)', 'Uang Keluar (Debet)', 'Porsi Dropping ke BRI 9560', 'Saldo Berjalan',
+                'Status', 'Tipe Dampak', 'Kategori Akun', 'Kode Akun Lawan', 'Nama Akun Lawan', 'Catatan',
+            ], null, 'A5');
+            $mb->fromArray(['01/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'SALDO AWAL', 0, 0, 0, 100000000, 'Saldo Awal', 'opening_balance', 'asset', '1100-02-003', 'BRI 3309 (PT)', ''], null, 'A6');
+            $mb->fromArray(['02/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'ESB:INDS DROPPING + SISA', 0, 55000000, 50000000, 45000000, 'Menunggu Konfirmasi', 'pending_asset', 'asset', '1100-01-004', 'Cash in transit (Mutasi Bank Belum Terklasifikasi)', '50jt dropping, 5jt transit'], null, 'A7');
+            $mb->fromArray(['05/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'SPBU SAWIT', 0, 5000000, 0, 40000000, 'Sudah Jelas', 'balance_sheet_delta', 'liability', '2100-01-006', 'Hutang SPBU', ''], null, 'A8');
+            $mb->fromArray(['09/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'GEMILANG ADI', 10000000, 0, 0, 50000000, 'Sudah Jelas', 'balance_sheet_delta', 'asset', 'B', 'Piutang Dagang', ''], null, 'A9');
+            $mb->fromArray(['10/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'RTGS MJS', 20000000, 0, 0, 70000000, 'Menunggu Konfirmasi', 'pending_liability', 'liability', '2100-09-998', 'Penerimaan Belum Terklasifikasi (MJS Sementara)', ''], null, 'A10');
+            $mb->fromArray(['25/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'Interest on Account', 100000, 0, 0, 70100000, 'Sudah Jelas', 'pnl', 'other_income', '9000-001', 'Pendapatan Atas Bunga Bank', ''], null, 'A11');
+            $mb->fromArray(['25/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'Tax', 0, 20000, 0, 70080000, 'Sudah Jelas', 'pnl', 'other_expense', '8000-001', 'Biaya Pajak Final Atas Bunga Bank', ''], null, 'A12');
+            $mb->fromArray(['25/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'Admin Fee', 0, 15000, 0, 70065000, 'Sudah Jelas', 'pnl', 'other_expense', '8000-002', 'Biaya Administrasi Bank & Buku Cek/Giro', ''], null, 'A13');
+            $mb->fromArray(['13/11/2026', 'BNI 8659 (Linggawati)', '1100-02-004', 'TITIPAN GAP', 8000000, 0, 0, 8000000, 'Menunggu Konfirmasi', 'balance_sheet_delta', 'liability', '2100-09-999', 'Hutang Titipan GAP (Sementara)', ''], null, 'A14');
+            $mb->fromArray(['15/11/2026', 'BRI 8504 (Emergency)', '1100-02-002', 'REIMBURSE NET', 200000, 0, 0, 200000, 'Sudah Jelas', 'balance_sheet_delta', 'asset', '1400-03-002', 'Piutang Klaim Heri', ''], null, 'A15');
+            $mb->fromArray(['30/11/2026', 'BRI 3309 (PT)', '1100-02-003', 'SALDO AKHIR', 38300000, 60035000, 50000000, 70065000, 'Saldo Akhir', 'closing_balance', 'asset', '1100-02-003', 'BRI 3309 (PT)', ''], null, 'A16');
+        }, 'MUTASI BANK TAMBAHAN TEST.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('xtrans', [
+            ['path' => $oaPath, 'name' => basename($oaPath)],
+            ['path' => $briPath, 'name' => basename($briPath)],
+            ['path' => $kasKecilPath, 'name' => basename($kasKecilPath)],
+            ['path' => $extraBankPath, 'name' => basename($extraBankPath)],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        $pnl = collect($preview['records'])->where('report_type', 'pnl')->keyBy('account_code');
+        $this->assertEqualsWithDelta(100000.0, (float) ($pnl->get('9000-001')['amount'] ?? 0), 0.01);
+        $this->assertEqualsWithDelta(20000.0, (float) ($pnl->get('8000-001')['amount'] ?? 0), 0.01);
+        $this->assertEqualsWithDelta(15000.0, (float) ($pnl->get('8000-002')['amount'] ?? 0), 0.01);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet');
+        // Extra bank net delta: (38.300.000 - 60.035.000) = -21.735.000; plus BRI 9560 +51.000.000 = +29.265.000
+        $bank = $bs->firstWhere('account_code', 'A.2');
+        $this->assertEqualsWithDelta(753398183.10 + 51000000.0 - 21735000.0, (float) $bank['amount'], 0.01);
+
+        // Piutang = 5.476.614.885,70 + 10jt OA - 2jt BRI 9560 - 10jt BRI 3309 = -2jt net
+        $piutang = $bs->firstWhere('account_code', 'B');
+        $this->assertEqualsWithDelta(5476614885.70 - 2000000.0, (float) $piutang['amount'], 0.01);
+
+        // Harta lancar lainnya E berkurang 200rb reimburse Heri; Hutang Dagang H berkurang 5jt bayar SPBU
+        $this->assertEqualsWithDelta(3287825124.39 - 200000.0, (float) $bs->firstWhere('account_code', 'E')['amount'], 0.01);
+        $this->assertEqualsWithDelta(4395188765.07 - 5000000.0, (float) $bs->firstWhere('account_code', 'H')['amount'], 0.01);
+
+        // Pos sementara terlihat eksplisit di Neraca
+        $this->assertEqualsWithDelta(5000000.0, (float) $bs->firstWhere('account_code', '1100-01-004')['amount'], 0.01);
+        $this->assertEqualsWithDelta(20000000.0, (float) $bs->firstWhere('account_code', '2100-09-998')['amount'], 0.01);
+        $this->assertEqualsWithDelta(8000000.0, (float) $bs->firstWhere('account_code', '2100-09-999')['amount'], 0.01);
+
+        // Satu-satunya selisih BS tersisa adalah +4.000.000 borongan OA yang belum dibayar kas (0 selisih dari mutasi bank!)
+        $naturalDiff = (float) $preview['summary']['asset'] - ((float) $preview['summary']['liability'] + (float) $preview['summary']['equity']);
+        $this->assertEqualsWithDelta(4000000.0, $naturalDiff, 0.01);
+
+        @unlink($oaPath);
+        @unlink($briPath);
+        @unlink($kasKecilPath);
+        @unlink($extraBankPath);
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

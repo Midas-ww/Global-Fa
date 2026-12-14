@@ -97,8 +97,8 @@ class TempImportService
             'xtrans' => [
                 'code' => 'xtrans',
                 'business_unit_code' => 'xtrans',
-                'title' => 'Xtrans / MJX (4 File: OA + Kas BRI + Kas Kecil)',
-                'subtitle' => 'Gabung OA List Galon, OA List SPS, LAP KAS BRI (Titie), & LAP KAS KECIL sekaligus (anti-dobel borongan & transfer kas)',
+                'title' => 'Xtrans / MJX (4 File + Opsional Mutasi Bank)',
+                'subtitle' => 'Gabung OA List Galon, OA List SPS, LAP KAS BRI (Titie), LAP KAS KECIL, & opsional Mutasi Bank Tambahan',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -2654,6 +2654,9 @@ class TempImportService
         $oaRevenueByPeriod = [];
         $briCashByPeriod = [];
         $pettyCashByPeriod = [];
+        $extraBankDeltaByPeriod = [];
+        $extraBankBsByPeriod = [];
+        $extraBankPendingNotes = [];
 
         foreach ($files as $file) {
             $path = $file['path'];
@@ -2760,6 +2763,51 @@ class TempImportService
                 if ($parsed['skipped_period'] > 0) {
                     $info[] = "{$filename}: {$parsed['skipped_period']} baris di luar periode target disaring.";
                 }
+            } elseif ($detected['role'] === 'bank_tambahan') {
+                $cashFilesCount++;
+                $parsed = $this->parseXtransExtraBankRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
+                $notes = "Rekap sementara Xtrans Mutasi Bank: {$filename}";
+
+                foreach ($parsed['pnl_rows'] as $pnlItem) {
+                    $this->addAggregated(
+                        $bucket,
+                        'xtrans',
+                        'XTRANS',
+                        $pnlItem['period'],
+                        'pnl',
+                        $pnlItem['category'],
+                        $pnlItem['account_code'],
+                        $pnlItem['account_name'],
+                        $pnlItem['amount'],
+                        $notes
+                    );
+                }
+
+                foreach ($parsed['bank_delta_by_period'] as $bPeriod => $bDelta) {
+                    $extraBankDeltaByPeriod[$bPeriod] = ($extraBankDeltaByPeriod[$bPeriod] ?? 0.0) + $bDelta;
+                }
+
+                foreach ($parsed['bs_rows_by_period'] as $bPeriod => $bsMap) {
+                    foreach ($bsMap as $bsKey => $bsEntry) {
+                        if (! isset($extraBankBsByPeriod[$bPeriod][$bsKey])) {
+                            $extraBankBsByPeriod[$bPeriod][$bsKey] = $bsEntry;
+                        } else {
+                            $extraBankBsByPeriod[$bPeriod][$bsKey]['amount'] += $bsEntry['amount'];
+                        }
+                    }
+                }
+
+                $filesSummary[] = "{$filename} [Mutasi Bank Tambahan — {$detected['sheet']}]: {$parsed['tx_count']} transaksi, net saldo bank Rp "
+                    .number_format($parsed['bank_net_delta'], 0, ',', '.')
+                    .", {$parsed['pending_count']} pos menunggu konfirmasi.";
+
+                if ($parsed['pending_count'] > 0) {
+                    $extraBankPendingNotes[] = "{$filename}: {$parsed['pending_count']} baris bertanda 'Menunggu Konfirmasi' sementara ditampung di Neraca (Cash in transit / Titipan / Penerimaan Belum Terklasifikasi). Ubah kolom Tipe Dampak & Akun Lawan di Excel setelah dikonfirmasi Bu Titik lalu unggah ulang.";
+                }
+
+                if ($parsed['skipped_period'] > 0) {
+                    $info[] = "{$filename}: {$parsed['skipped_period']} baris di luar periode target disaring.";
+                }
             } else {
                 $cashFilesCount++;
                 $parsed = $this->parseXtransPettyCashRows($path, $filename, $detected['sheet'], $targetPeriod, $filterPeriod);
@@ -2806,8 +2854,14 @@ class TempImportService
             $bucket,
             $oaRevenueByPeriod,
             $briCashByPeriod,
-            $pettyCashByPeriod
+            $pettyCashByPeriod,
+            $extraBankDeltaByPeriod,
+            $extraBankBsByPeriod
         );
+
+        foreach ($extraBankPendingNotes as $pendingNote) {
+            $warnings[] = $pendingNote;
+        }
 
         if ($oaFilesCount > 0 && $cashFilesCount === 0) {
             $info[] = 'Catatan: File OA hanya memuat Omset (4000-*) & Borongan Supir (5000-*). Unggah bersama LAP KAS BRI & LAP KAS KECIL sekaligus jika ingin melengkapi Biaya Armada & Biaya Umum.';
@@ -2833,19 +2887,23 @@ class TempImportService
     }
 
     /**
-     * Susun Neraca Sementara (balance_sheet) Xtrans yang seimbang dari saldo bulan lalu + mutasi 4 file.
+     * Susun Neraca Sementara (balance_sheet) Xtrans yang seimbang dari saldo bulan lalu + mutasi kas/bank & OA.
      *
      * @param  array<string, array<string, mixed>>  $bucket
      * @param  array<string, float>  $oaRevenueByPeriod
      * @param  array<string, array<int, array{opening: float, closing: float, customer_receipts: float}>>  $briCashByPeriod
      * @param  array<string, array<int, array{opening: float, closing: float}>>  $pettyCashByPeriod
+     * @param  array<string, float>  $extraBankDeltaByPeriod
+     * @param  array<string, array<string, array{category: string, account_code: string, account_name: string, amount: float, notes: string}>>  $extraBankBsByPeriod
      * @return array{used_carry_forward: bool}
      */
     protected function appendXtransTempBalanceSheet(
         array &$bucket,
         array $oaRevenueByPeriod,
         array $briCashByPeriod,
-        array $pettyCashByPeriod
+        array $pettyCashByPeriod,
+        array $extraBankDeltaByPeriod = [],
+        array $extraBankBsByPeriod = []
     ): array {
         $activePeriods = array_values(array_unique(array_map(
             fn (array $r): string => (string) $r['period'],
@@ -2958,16 +3016,20 @@ class TempImportService
                 }
             }
 
-            if ($hasBri) {
+            $extraBankDelta = (float) ($extraBankDeltaByPeriod[$period] ?? 0.0);
+            $hasExtraBank = array_key_exists($period, $extraBankDeltaByPeriod);
+
+            if ($hasBri || $hasExtraBank) {
+                $totalBankDelta = ($hasBri ? $briDelta : 0.0) + $extraBankDelta;
                 if ($bankIdx !== null) {
-                    $bsRows[$bankIdx]['amount'] = round($bsRows[$bankIdx]['amount'] + $briDelta, 2);
+                    $bsRows[$bankIdx]['amount'] = round($bsRows[$bankIdx]['amount'] + $totalBankDelta, 2);
                 } else {
                     $bsRows[] = [
                         'category' => 'asset',
                         'account_code' => 'A.2',
                         'account_name' => 'Kas Di Bank',
-                        'amount' => round($briClosing, 2),
-                        'notes' => 'Saldo akhir LAP KAS BRI Titie Xtrans',
+                        'amount' => round(($hasBri ? $briClosing : 0.0) + $extraBankDelta, 2),
+                        'notes' => 'Saldo kas di bank Xtrans',
                     ];
                 }
             }
@@ -2997,6 +3059,13 @@ class TempImportService
                     'amount' => round($netProfit, 2),
                     'notes' => 'Laba (Rugi) Sementara P&L Xtrans',
                 ];
+            }
+
+            foreach ($extraBankBsByPeriod[$period] ?? [] as $adjEntry) {
+                if (abs((float) $adjEntry['amount']) < 0.001) {
+                    continue;
+                }
+                $this->applyXtransExtraBankBsAdjustment($bsRows, $adjEntry);
             }
 
             foreach ($bsRows as $bsRow) {
@@ -3062,6 +3131,9 @@ class TempImportService
             if (strcasecmp(trim($sn), 'Master Data') === 0 || str_contains(strtoupper($sn), 'MASTER DATA')) {
                 return ['role' => 'oa', 'sheet' => $sn];
             }
+            if (strcasecmp(trim($sn), 'MUTASI BANK') === 0) {
+                return ['role' => 'bank_tambahan', 'sheet' => $sn];
+            }
         }
 
         // Prioritaskan sheet bulan utama tanpa akhiran duplikat " (2)", " (3)", dll.
@@ -3099,10 +3171,16 @@ class TempImportService
             ) {
                 return ['role' => 'kas_bri', 'sheet' => $sn];
             }
+
+            if (str_contains($previewText, 'KODE AKUN BANK')
+                && (str_contains($previewText, 'UANG MASUK') || str_contains($previewText, 'TIPE DAMPAK'))
+            ) {
+                return ['role' => 'bank_tambahan', 'sheet' => $sn];
+            }
         }
 
         throw new \InvalidArgumentException(
-            "File '{$filename}' tidak dikenali sebagai berkas Xtrans (OA List, LAP KAS BRI, atau LAP KAS KECIL)."
+            "File '{$filename}' tidak dikenali sebagai berkas Xtrans (OA List, LAP KAS BRI, LAP KAS KECIL, atau MUTASI BANK TAMBAHAN)."
         );
     }
 
@@ -3576,6 +3654,259 @@ class TempImportService
             'included_total' => $includedTotal,
             'skipped_period' => $skippedPeriod,
             'cash_balances' => $cashBalances,
+        ];
+    }
+
+    /**
+     * Ekstrak mutasi bank tambahan Xtrans (BRI 3309, BRI 8504, BNI 8659) dari sheet 'MUTASI BANK'.
+     *
+     * @return array{
+     *     pnl_rows: array<int, array{period: string, category: string, account_code: string, account_name: string, amount: float}>,
+     *     bank_delta_by_period: array<string, float>,
+     *     bs_rows_by_period: array<string, array<string, array{category: string, account_code: string, account_name: string, amount: float, notes: string}>>,
+     *     tx_count: int,
+     *     pending_count: int,
+     *     bank_net_delta: float,
+     *     skipped_period: int
+     * }
+     */
+    protected function parseXtransExtraBankRows(
+        string $filePath,
+        string $filename,
+        string $targetSheet,
+        string $targetPeriod,
+        bool $filterPeriod
+    ): array {
+        $colMap = null;
+        $pnlRows = [];
+        $bankDeltaByPeriod = [];
+        $bsRowsByPeriod = [];
+        $txCount = 0;
+        $pendingCount = 0;
+        $bankNetDelta = 0.0;
+        $skippedPeriod = 0;
+
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row, int $rowNum) use (
+            &$colMap,
+            &$pnlRows,
+            &$bankDeltaByPeriod,
+            &$bsRowsByPeriod,
+            &$txCount,
+            &$pendingCount,
+            &$bankNetDelta,
+            &$skippedPeriod,
+            $targetPeriod,
+            $filterPeriod,
+            $filename
+        ): bool {
+            if ($colMap === null) {
+                $upper = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $joined = implode('|', $upper);
+                if (str_contains($joined, 'KODE AKUN BANK') && (str_contains($joined, 'UANG MASUK') || str_contains($joined, 'TIPE DAMPAK'))) {
+                    $colMap = [];
+                    foreach ($upper as $idx => $h) {
+                        if ($h === 'TANGGAL') {
+                            $colMap['date'] = $idx;
+                        } elseif (str_contains($h, 'KODE AKUN BANK')) {
+                            $colMap['bank_code'] = $idx;
+                        } elseif (str_contains($h, 'URAIAN')) {
+                            $colMap['desc'] = $idx;
+                        } elseif (str_contains($h, 'UANG MASUK')) {
+                            $colMap['in'] = $idx;
+                        } elseif (str_contains($h, 'UANG KELUAR')) {
+                            $colMap['out'] = $idx;
+                        } elseif (str_contains($h, 'DROPPING')) {
+                            $colMap['drop'] = $idx;
+                        } elseif ($h === 'STATUS') {
+                            $colMap['status'] = $idx;
+                        } elseif (str_contains($h, 'TIPE DAMPAK')) {
+                            $colMap['impact'] = $idx;
+                        } elseif (str_contains($h, 'KATEGORI')) {
+                            $colMap['category'] = $idx;
+                        } elseif (str_contains($h, 'KODE AKUN LAWAN')) {
+                            $colMap['acc_code'] = $idx;
+                        } elseif (str_contains($h, 'NAMA AKUN LAWAN')) {
+                            $colMap['acc_name'] = $idx;
+                        }
+                    }
+                }
+
+                return true;
+            }
+
+            $impact = strtolower(trim((string) ($row[$colMap['impact'] ?? -1] ?? '')));
+            if ($impact === 'opening_balance' || $impact === 'closing_balance') {
+                return true;
+            }
+
+            $in = $this->cleanNumeric($row[$colMap['in'] ?? -1] ?? 0);
+            $out = $this->cleanNumeric($row[$colMap['out'] ?? -1] ?? 0);
+            if ($in < 0.001 && $out < 0.001) {
+                return true;
+            }
+
+            $rowPeriod = $targetPeriod;
+            $rawDt = $row[$colMap['date'] ?? 0] ?? null;
+            $dt = $this->parseFlexibleDate($rawDt);
+            if ($dt) {
+                $rowPeriod = $dt->format('Y-m-01');
+            }
+
+            if ($filterPeriod && $rowPeriod !== $targetPeriod) {
+                $skippedPeriod++;
+
+                return true;
+            }
+
+            $txCount++;
+            $delta = round($in - $out, 2);
+            $bankDeltaByPeriod[$rowPeriod] = ($bankDeltaByPeriod[$rowPeriod] ?? 0.0) + $delta;
+            $bankNetDelta += $delta;
+
+            $status = strtolower(trim((string) ($row[$colMap['status'] ?? -1] ?? '')));
+            if (str_contains($status, 'menunggu') || str_contains($impact, 'pending')) {
+                $pendingCount++;
+            }
+
+            if ($impact === 'dropping_internal') {
+                return true;
+            }
+
+            $category = strtolower(trim((string) ($row[$colMap['category'] ?? -1] ?? '')));
+            $accCode = trim((string) ($row[$colMap['acc_code'] ?? -1] ?? ''));
+            $accName = trim((string) ($row[$colMap['acc_name'] ?? -1] ?? ''));
+            $drop = isset($colMap['drop']) ? $this->cleanNumeric($row[$colMap['drop']] ?? 0) : 0.0;
+
+            if ($impact === 'pnl') {
+                $amount = $in > 0.001 ? $in : $out;
+                $validPnlCats = ['revenue', 'cogs', 'opex', 'other_income', 'other_expense'];
+                $pnlCat = in_array($category, $validPnlCats, true)
+                    ? $category
+                    : ($in > 0.001 ? 'other_income' : 'other_expense');
+
+                if ($accName !== '' && $amount > 0.001) {
+                    $pnlRows[] = [
+                        'period' => $rowPeriod,
+                        'category' => $pnlCat,
+                        'account_code' => $accCode,
+                        'account_name' => $accName,
+                        'amount' => $amount,
+                    ];
+                }
+
+                return true;
+            }
+
+            if (in_array($impact, ['balance_sheet_delta', 'pending_asset', 'pending_liability'], true)) {
+                $netIn = $in;
+                $netOut = max(0.0, round($out - $drop, 2));
+                if ($netIn < 0.001 && $netOut < 0.001) {
+                    return true;
+                }
+
+                $bsCat = in_array($category, ['asset', 'liability', 'equity'], true)
+                    ? $category
+                    : ($netOut > 0.001 ? 'asset' : 'liability');
+
+                $signedDelta = $bsCat === 'asset'
+                    ? round($netOut - $netIn, 2)
+                    : round($netIn - $netOut, 2);
+
+                if (abs($signedDelta) < 0.001 || $accName === '') {
+                    return true;
+                }
+
+                $key = "{$bsCat}|{$accCode}|{$accName}";
+                if (! isset($bsRowsByPeriod[$rowPeriod][$key])) {
+                    $bsRowsByPeriod[$rowPeriod][$key] = [
+                        'category' => $bsCat,
+                        'account_code' => $accCode,
+                        'account_name' => $accName,
+                        'amount' => 0.0,
+                        'notes' => "Mutasi Bank Tambahan Xtrans ({$filename})",
+                    ];
+                }
+                $bsRowsByPeriod[$rowPeriod][$key]['amount'] += $signedDelta;
+            }
+
+            return true;
+        });
+
+        if ($colMap === null) {
+            throw new \InvalidArgumentException(
+                "Header tabel Mutasi Bank Tambahan (Kode Akun Bank, Uang Masuk, Uang Keluar, Tipe Dampak) pada sheet '{$targetSheet}' file '{$filename}' tidak ditemukan."
+            );
+        }
+
+        return [
+            'pnl_rows' => $pnlRows,
+            'bank_delta_by_period' => $bankDeltaByPeriod,
+            'bs_rows_by_period' => $bsRowsByPeriod,
+            'tx_count' => $txCount,
+            'pending_count' => $pendingCount,
+            'bank_net_delta' => round($bankNetDelta, 2),
+            'skipped_period' => $skippedPeriod,
+        ];
+    }
+
+    /**
+     * Terapkan penyesuaian pos Neraca Sementara dari Mutasi Bank Tambahan (gabung ke akun carry-forward bila cocok).
+     *
+     * @param  array<int, array{category: string, account_code: ?string, account_name: string, amount: float, notes: string}>  $bsRows
+     * @param  array{category: string, account_code: string, account_name: string, amount: float, notes: string}  $adjEntry
+     */
+    protected function applyXtransExtraBankBsAdjustment(array &$bsRows, array $adjEntry): void
+    {
+        $targetCat = strtolower($adjEntry['category']);
+        $targetCode = strtoupper(trim($adjEntry['account_code']));
+        $targetName = trim($adjEntry['account_name']);
+        $delta = round((float) $adjEntry['amount'], 2);
+
+        $matchIdx = null;
+        foreach ($bsRows as $idx => $row) {
+            if (strtolower($row['category']) !== $targetCat) {
+                continue;
+            }
+            $rowCode = strtoupper(trim((string) ($row['account_code'] ?? '')));
+            if ($targetCode !== '' && $rowCode === $targetCode) {
+                $matchIdx = $idx;
+                break;
+            }
+        }
+
+        if ($matchIdx === null && $targetCode !== '') {
+            $rollUpCode = match (true) {
+                $targetCat === 'asset' && str_starts_with($targetCode, '1400-03-') => 'E',
+                $targetCat === 'liability' && str_starts_with($targetCode, '2100-01-') => 'H',
+                $targetCat === 'liability' && str_starts_with($targetCode, '2100-02-') => 'I',
+                $targetCat === 'liability' && str_starts_with($targetCode, '2200-') => 'K',
+                default => null,
+            };
+
+            if ($rollUpCode !== null) {
+                foreach ($bsRows as $idx => $row) {
+                    if (strtolower($row['category']) === $targetCat
+                        && strtoupper(trim((string) ($row['account_code'] ?? ''))) === $rollUpCode
+                    ) {
+                        $matchIdx = $idx;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if ($matchIdx !== null) {
+            $bsRows[$matchIdx]['amount'] = round((float) $bsRows[$matchIdx]['amount'] + $delta, 2);
+
+            return;
+        }
+
+        $bsRows[] = [
+            'category' => $targetCat,
+            'account_code' => $targetCode !== '' ? $targetCode : null,
+            'account_name' => $targetName,
+            'amount' => $delta,
+            'notes' => $adjEntry['notes'],
         ];
     }
 

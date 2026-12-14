@@ -572,8 +572,8 @@ const TEMP_MODE_HINTS = {
     },
     xtrans: {
         multi: true,
-        headline: 'Pilih 4 file Xtrans: OA List Galon, OA List SPS, LAP KAS BRI, & LAP KAS KECIL',
-        hint: 'Unggah ke-4 file bersamaan — otomatis cegah dobel borongan rute & transfer BRI → Kas Kecil'
+        headline: 'Pilih 4 file Xtrans (+ opsional MUTASI BANK TAMBAHAN .xlsx)',
+        hint: 'Unggah OA Galon, OA SPS, LAP KAS BRI, LAP KAS KECIL (+ file rekap BRI 3309/8504/BNI 8659 bila ada)'
     },
     universal: {
         multi: false,
