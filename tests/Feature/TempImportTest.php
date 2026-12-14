@@ -1676,6 +1676,67 @@ class TempImportTest extends TestCase
         @unlink($kasKecilPath);
     }
 
+    public function test_xtrans_cash_classification_captures_laka_interest_meal_and_parts_accurately(): void
+    {
+        $briPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'PT. MEKAR JAYA X-TRANS JAYA');
+            $nov->setCellValue('A2', 'LAPORAN KAS BRI');
+            $nov->fromArray(['Tanggal', 'ARMADA', 'DRIVER', 'RUTE', 'SJ', 'Tanggal', 'Transaksi', 'Transaksi', 'Debet', 0, 'SALDO'], null, 'A5');
+            $nov->fromArray([46327, "SALDO OKT '26", "SALDO OKT '26", "SALDO OKT '26", '', 46327, 'Saldo Awal', 'Saldo Awal', 50000000, 0, 50000000], null, 'A6');
+            // Bunga bank Debet -> 9000-001
+            $nov->fromArray([46335, 'INTEREST ON ACCOUNT', 'INTEREST ON ACCOUNT', 'INTEREST ON ACCOUNT', 'INTEREST ON ACCOUNT', 46335, 'Interest on Account', 'Interest on Account', 68268, 0, 50068268], null, 'A7');
+            // LAKA pada RUTE=LAKA/SJ=LAKA tidak boleh ter-skip -> 6000-02-038
+            $nov->fromArray([46336, 'G8203OA', 'ABU SHOLEH', 'LAKA', 'LAKA', 46336, 'AKOMODASI LAKA', '', 0, 1500000, 48568268], null, 'A8');
+            // TKBM pada deskripsi tanpa BIAYA di RUTE -> 5000-013
+            $nov->fromArray([46336, 'G9477OA', 'ZAENAL', 'MGLGSLTG', 'MGLGSLTG', 46336, 'G9477OATKBMMGLGSLTG9NOVZAENAL', '', 0, 370000, 48198268], null, 'A9');
+            // Uang makan montir -> 6000-01-004
+            $nov->fromArray([46337, 'BIAYA UMUM', 'BIAYA UMUM', 'BIAYA UMUM', '', 46337, 'BIAYA UMUMUMMNTRWB22OKTSD3NOVVRM', '', 0, 330000, 47868268], null, 'A10');
+            // SLF & PBG Garasi tidak boleh masuk 6000-02-019 Biaya Pajak
+            $nov->fromArray([46337, 'BIAYA UMUM', 'BIAYA UMUM', 'BIAYA UMUM', '', 46337, 'BIAYA UMUMBI SLF N PBGGARASISETONOVIAHO', '', 0, 49522000, -1653732], null, 'A11');
+            // RINGSOLAR -> 5000-700 (bukan BBM 5000-011), DAFTAR BARCODE BBM -> 5000-016 (bukan BBM 5000-011), 3LTROLI HDRLS -> 5000-700
+            $nov->fromArray([46338, 'G8283OA', 'RATNOM', 'BIAYA ARMADA', 'BIAYA ARMADA', 46338, 'G8283OARINGSOLAR30NOVVIARATNOM', '', 0, 40000, -1693732], null, 'A12');
+            $nov->fromArray([46338, 'G9064OA', 'HAMDI', 'BIAYA ARMADA', 'BIAYA ARMADA', 46338, 'BI DAFTAR BARCODE BBM SOLAR', '', 0, 200000, -1893732], null, 'A13');
+            $nov->fromArray([46338, 'G9477OA', 'ZAENAL', 'BIAYA ARMADA', 'BIAYA ARMADA', 46338, 'G9477OA3LTROLI HDRLS13NOVZAENAL', '', 0, 126000, -2019732], null, 'A14');
+        }, 'LAP KAS BRI XTRANS EDGE.xlsx');
+
+        $kasKecilPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $nov = $ss->getActiveSheet();
+            $nov->setTitle("NOV '26");
+            $nov->setCellValue('A1', 'CV. MEKAR JAYA X-TRANS');
+            $nov->setCellValue('A2', 'LAPORAN KAS KECIL');
+            $nov->fromArray(['TANGGAL ', 'KETERANGAN', 'ARMADA', 'DRIVER', 'D', 'K', 'SALDO'], null, 'A6');
+            // FILTER SOLAR -> 5000-700, LAS KARBIT TANGKI SOLAR -> 5000-016, CEK FISIK -> 5000-017, MATERAI -> 6000-02-015
+            $nov->fromArray([46335, 'FILTER SOLAR ATAS + BP FILTER SOLAR', 'G 8194 OA', 'SUPIR', 0, 185000, 815000], null, 'A7');
+            $nov->fromArray([46336, 'LAS KARBIT TANGKI SOLAR', 'G 9021 OA', 'SUPIR', 0, 50000, 765000], null, 'A8');
+            $nov->fromArray([46337, 'BI CEK FISIK ARMADA VIA HO', 'G 9028 OA', 'HO', 0, 150000, 615000], null, 'A9');
+            $nov->fromArray([46338, '50LBR MATERAI @10RB + PARKR 2RB', 'BIAYA UMUM', 'HO', 0, 502000, 113000], null, 'A10');
+        }, 'LAP KAS KECIL XTRANS EDGE.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('xtrans', [
+            ['path' => $briPath, 'name' => basename($briPath)],
+            ['path' => $kasKecilPath, 'name' => basename($kasKecilPath)],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        $pnl = collect($preview['records'])->where('report_type', 'pnl')->keyBy('account_code');
+
+        $this->assertEquals(68268.0, (float) ($pnl->get('9000-001')['amount'] ?? 0));
+        $this->assertEquals(1500000.0, (float) ($pnl->get('6000-02-038')['amount'] ?? 0));
+        $this->assertEquals(370000.0, (float) ($pnl->get('5000-013')['amount'] ?? 0));
+        $this->assertEquals(330000.0, (float) ($pnl->get('6000-01-004')['amount'] ?? 0));
+        $this->assertEquals(49522000.0, (float) ($pnl->get('6000-02-034')['amount'] ?? 0));
+        $this->assertNull($pnl->get('6000-02-019'));
+        $this->assertNull($pnl->get('5000-011'));
+        $this->assertEquals(351000.0, (float) ($pnl->get('5000-700')['amount'] ?? 0));
+        $this->assertEquals(250000.0, (float) ($pnl->get('5000-016')['amount'] ?? 0));
+        $this->assertEquals(150000.0, (float) ($pnl->get('5000-017')['amount'] ?? 0));
+        $this->assertEquals(502000.0, (float) ($pnl->get('6000-02-015')['amount'] ?? 0));
+
+        @unlink($briPath);
+        @unlink($kasKecilPath);
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

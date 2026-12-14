@@ -2738,6 +2738,21 @@ class TempImportService
                     );
                 }
 
+                foreach ($parsed['income_rows'] as $incItem) {
+                    $this->addAggregated(
+                        $bucket,
+                        'xtrans',
+                        'XTRANS',
+                        $incItem['period'],
+                        'pnl',
+                        $incItem['category'],
+                        $incItem['account_code'],
+                        $incItem['account_name'],
+                        $incItem['amount'],
+                        $notes
+                    );
+                }
+
                 $filesSummary[] = "{$filename} [Kas BRI — {$detected['sheet']}]: {$parsed['included_count']} biaya non-borongan (Rp "
                     .number_format($parsed['included_total'], 0, ',', '.')
                     ."), mengecualikan {$parsed['skipped_borongan']} borongan rute & {$parsed['skipped_internal']} transfer kas kecil/internal.";
@@ -3245,6 +3260,7 @@ class TempImportService
      *
      * @return array{
      *   rows: array<int, array{period: string, armada: string, rute: string, desc: string, amount: float}>,
+     *   income_rows: array<int, array{period: string, category: string, account_code: string, account_name: string, amount: float}>,
      *   included_count: int,
      *   included_total: float,
      *   skipped_borongan: int,
@@ -3262,6 +3278,7 @@ class TempImportService
     ): array {
         $colMap = null;
         $rows = [];
+        $incomeRows = [];
         $includedTotal = 0.0;
         $skippedBorongan = 0;
         $skippedInternal = 0;
@@ -3269,7 +3286,7 @@ class TempImportService
         $openingSaldo = null;
         $cashBalances = [];
 
-        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$includedTotal, &$skippedBorongan, &$skippedInternal, &$skippedPeriod, &$openingSaldo, &$cashBalances, $targetPeriod, $filterPeriod): bool {
+        $this->readWorkbookSheetRows($filePath, $targetSheet, function (array $row) use (&$colMap, &$rows, &$incomeRows, &$includedTotal, &$skippedBorongan, &$skippedInternal, &$skippedPeriod, &$openingSaldo, &$cashBalances, $targetPeriod, $filterPeriod): bool {
             if ($colMap === null) {
                 $upperRow = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
                 $detected = [];
@@ -3335,6 +3352,15 @@ class TempImportService
                 if ($debet > 0.001 && ($armada === 'PENDAPATAN LAIN2' || str_contains($rute, 'PENDAPATAN'))) {
                     $cashBalances[$rowPeriod]['customer_receipts'] += $debet;
                 }
+                if ($debet > 0.001 && (str_contains($armada, 'INTEREST') || str_contains($rute, 'INTEREST'))) {
+                    $incomeRows[] = [
+                        'period' => $rowPeriod,
+                        'category' => 'other_income',
+                        'account_code' => '9000-001',
+                        'account_name' => 'Pendapatan Atas Bunga Bank',
+                        'amount' => $debet,
+                    ];
+                }
             }
 
             if ($kredit <= 0.001) {
@@ -3371,6 +3397,9 @@ class TempImportService
                 || str_contains($sj, 'BIAYA')
                 || str_contains($armada, 'BIAYA')
                 || str_contains($driver, 'BIAYA')
+                || str_contains($rute, 'LAKA')
+                || str_contains($sj, 'LAKA')
+                || str_contains($upperDesc, 'TKBM')
                 || str_starts_with($armada, 'ADM')
                 || str_contains($armada, 'CLAIM')
                 || $armada === 'TAX'
@@ -3411,6 +3440,7 @@ class TempImportService
 
         return [
             'rows' => $rows,
+            'income_rows' => $incomeRows,
             'included_count' => count($rows),
             'included_total' => $includedTotal,
             'skipped_borongan' => $skippedBorongan,
@@ -3576,13 +3606,13 @@ class TempImportService
         if (str_contains($text, 'LAKA')) {
             return ['category' => 'opex', 'account_code' => '6000-02-038', 'account_name' => 'Biaya LAKA'];
         }
-        if (str_contains($text, 'STNK') || str_contains($text, 'SKRB') || str_contains($text, 'KIR ')) {
+        if (str_contains($text, 'STNK') || str_contains($text, 'SKRB') || str_contains($text, 'KIR ') || str_contains($text, 'CEK FISIK')) {
             return ['category' => 'cogs', 'account_code' => '5000-017', 'account_name' => 'COGS - Pengurusan adm Kendaraan (STNK dll)'];
         }
 
         // Aturan OPEX kantor hanya dijalankan jika baris bukan biaya operasional armada berplat/BIAYA ARMADA
         if (! $hasTruckPlate || $isGeneral) {
-            if (str_contains($text, 'PPH') || str_contains($text, 'PAJAK') || str_contains($text, 'SLF') || str_contains($text, 'PBG') || str_contains($text, 'MATERAI')) {
+            if (str_contains($text, 'PPH') || str_contains($text, 'PAJAK')) {
                 return ['category' => 'opex', 'account_code' => '6000-02-019', 'account_name' => 'Biaya Pajak'];
             }
             if (str_contains($text, 'BPJS')) {
@@ -3593,6 +3623,9 @@ class TempImportService
             }
             if (str_contains($text, 'THR')) {
                 return ['category' => 'opex', 'account_code' => '6000-01-003', 'account_name' => 'Biaya THR'];
+            }
+            if (str_contains($text, 'UANG MAKAN') || preg_match('/(?:BIAYA\s+UMUM|\b)UM(?:MNTR|SLAMET|SLMET|IRMAN)\w*\b/', $text)) {
+                return ['category' => 'opex', 'account_code' => '6000-01-004', 'account_name' => 'Uang Makan'];
             }
             if (str_contains($text, 'ASURANSI') || preg_match('/(?:UMUM|\b)ASS\d*\b/', $text) || str_contains($text, 'UMUMASS')) {
                 return ['category' => 'opex', 'account_code' => '6000-02-007', 'account_name' => 'Biaya Asuransi'];
@@ -3616,7 +3649,7 @@ class TempImportService
             if (str_contains($text, 'TLKM') || str_contains($text, 'INTERNET') || str_contains($text, 'INTRNT') || str_contains($text, 'WIFI') || str_contains($text, 'TELEPON') || str_contains($text, 'TELPON') || str_contains($text, 'PULSA') || str_contains($text, 'QUOTA') || str_contains($text, 'BRIVA')) {
                 return ['category' => 'opex', 'account_code' => '6000-02-004', 'account_name' => 'Biaya Internet, Telepon & Kabel'];
             }
-            if (preg_match('/(\bATK\b|TAG ATK|FOTOCOPY)/', $text)) {
+            if (preg_match('/(\bATK\b|TAG ATK|FOTOCOPY|MATERAI)/', $text)) {
                 return ['category' => 'opex', 'account_code' => '6000-02-015', 'account_name' => 'Perlengkapan dan alat tulis kantor'];
             }
             if (str_contains($text, 'JAGA') && (str_contains($text, 'MALAM') || str_contains($text, 'MALM'))) {
@@ -3629,7 +3662,13 @@ class TempImportService
                 return ['category' => 'opex', 'account_code' => '6000-02-013', 'account_name' => 'Biaya Keperluan & Perlengkapan Dapur'];
             }
         }
-        if (str_contains($text, 'SOLAR') || str_contains($text, 'BBM') || str_contains($text, 'SPBU')) {
+        $isSolarPartOrRepair = str_contains($text, 'FILTER')
+            || str_contains($text, 'FLTR')
+            || str_contains($text, 'RINGSOLAR')
+            || str_contains($text, 'RING SOLAR')
+            || str_contains($text, 'TANGKI SOLAR')
+            || str_contains($text, 'BARCODE');
+        if (! $isSolarPartOrRepair && (str_contains($text, 'SOLAR') || str_contains($text, 'BBM') || str_contains($text, 'SPBU'))) {
             if ($isGeneral && ! $hasTruckPlate) {
                 return ['category' => 'opex', 'account_code' => '6000-02-006', 'account_name' => 'Biaya BBM operasinal (non armada)'];
             }
@@ -3651,7 +3690,7 @@ class TempImportService
         if (str_contains($text, 'PLAT B') || (preg_match('/^B\s*\d{3,4}/', $uArm) && str_contains($text, 'PNDPTN'))) {
             return ['category' => 'cogs', 'account_code' => '5000-012', 'account_name' => 'COGS - Transfer ke Plat B'];
         }
-        if (preg_match('/(ONDERDIL|BAUT|\bBAN\b|TMBL|TAMBAL|BEARING|FILTER|FLTR|SLNG|SELANG|\bOLI\b|DYNAMO|DINAMO|LAMPU|WIPER|RADIATOR|SIEL|SEAL|KRUK|KOPLING|KPLNG|LAGHR|LGHR|KMPS|PERNO|TROLLR|CAT|SIKAFLEX)/', $text)) {
+        if (preg_match('/(ONDERDIL|BAUT|\bBAN\b|TMBL|TAMBAL|BEARING|FILTER|FLTR|SLNG|SELANG|\bOLI\b|LTROLI|OLIMESIN|OLIPOWER|DYNAMO|DINAMO|LAMPU|WIPER|RADIATOR|SIEL|SEAL|KRUK|KOPLING|KPLNG|LAGHR|LGHR|KMPS|PERNO|TROLLR|CAT|SIKAFLEX|RINGSOLAR|RING\s*SOLAR|RING\s*CINCIN|SPION|SEKRING|SEKERING|PACKING|BEGEL|BOSHPMP|BOSHPM|TUTUPTANGKI|HENDLE|PIPA)/', $text)) {
             return ['category' => 'cogs', 'account_code' => '5000-700', 'account_name' => 'COGS - Biaya Onderdil'];
         }
         if ($hasTruckPlate) {
