@@ -688,13 +688,13 @@ class ConsolidationReportService
     public function getConsolidatedBalanceSheet(string $period, ?string $buCode = null, ?string $entityCode = null): array
     {
         $query = GlobalFinancialRecord::query()
-            ->where('period', $period)
+            ->whereDate('period', $period)
             ->where('report_type', 'balance_sheet');
 
         if ($buCode) {
             if ($buCode === 'ccod') {
                 $hasCcodBs = GlobalFinancialRecord::query()
-                    ->where('period', $period)
+                    ->whereDate('period', $period)
                     ->where('report_type', 'balance_sheet')
                     ->where('business_unit_code', 'ccod')
                     ->exists();
@@ -821,11 +821,27 @@ class ConsolidationReportService
         $eliminationAmount = (float) $eliminations->sum('amount');
         $rules = $this->eliminationService->getRules();
 
+        $tempUnitCodes = $records
+            ->filter(fn ($r): bool => $this->isRunningTempRecord($r))
+            ->pluck('business_unit_code')
+            ->unique()
+            ->values()
+            ->all();
+        $runningUnits = ! empty($tempUnitCodes)
+            ? GlobalBusinessUnit::query()
+                ->whereIn('code', $tempUnitCodes)
+                ->orderBy('sort_order')
+                ->pluck('name')
+                ->values()
+                ->all()
+            : [];
+
         return [
             'period' => $period,
             'period_label' => Carbon::parse($period)->translatedFormat('F Y'),
             'has_official_data' => $hasOfficialData,
             'has_temp_data' => $hasTempData,
+            'running_units' => $runningUnits,
             'has_manual_data' => $hasManualData,
             'is_skeleton' => $isSkeleton,
             'account_suggestions' => $accountSuggestions,
@@ -858,18 +874,24 @@ class ConsolidationReportService
      */
     protected function hasRunningTempRecords(Collection $records): bool
     {
-        return $records->contains(function ($r): bool {
-            $sourceType = (string) ($r->source_type ?? '');
-            if ($sourceType === 'excel_temp') {
-                return true;
-            }
+        return $records->contains(fn ($r): bool => $this->isRunningTempRecord($r));
+    }
 
-            if (in_array($sourceType, ['database_sync', 'api'], true)) {
-                return false;
-            }
+    /**
+     * Cek apakah satu baris record berasal dari data sementara (Import Sementara / status running non-sync).
+     */
+    protected function isRunningTempRecord(object $r): bool
+    {
+        $sourceType = (string) ($r->source_type ?? '');
+        if ($sourceType === 'excel_temp') {
+            return true;
+        }
 
-            return ($r->status ?? 'final') === 'running';
-        });
+        if (in_array($sourceType, ['database_sync', 'api'], true)) {
+            return false;
+        }
+
+        return ($r->status ?? 'final') === 'running';
     }
 
     /**

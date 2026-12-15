@@ -1,8 +1,28 @@
 @php
     $curReportType = $reportType ?? 'pnl';
     $curBuCode = $selectedBu ?: 'all';
-    $status = $periodNote?->closing_status; // null jika belum diset user
-    $hasNote = !empty($periodNote?->notes);
+    $hasAutoTempData = $curReportType === 'balance_sheet'
+        ? ! empty($bs['has_temp_data'])
+        : ! empty($pnl['has_running_data']);
+    $autoRunningUnits = $curReportType === 'balance_sheet'
+        ? ($bs['running_units'] ?? [])
+        : ($pnl['running_units'] ?? []);
+    $isAutoUnclosed = $periodNote === null && $hasAutoTempData;
+
+    $status = $periodNote?->closing_status ?? ($isAutoUnclosed ? 'unclosed' : null);
+    $autoNoteText = null;
+    if ($isAutoUnclosed) {
+        $reportLabel = $curReportType === 'balance_sheet' ? 'Neraca' : 'Laba Rugi (P&L)';
+        if (! $selectedBu && ! empty($autoRunningUnits)) {
+            $autoNoteText = "Belum closing — sebagian unit pada {$reportLabel} periode ini masih menggunakan Data Sementara (Running): " . implode(', ', $autoRunningUnits) . '.';
+        } else {
+            $autoNoteText = "Belum closing — {$reportLabel} periode ini masih menggunakan Data Sementara (Running / belum tutup buku resmi).";
+        }
+    }
+
+    $hasManualNote = ! empty($periodNote?->notes);
+    $displayNoteText = $hasManualNote ? $periodNote->notes : $autoNoteText;
+    $hasNote = ! empty($displayNoteText);
     $canEditNote = $canEditNote ?? (auth()->user()?->canEditPeriodNotes() ?? false);
 @endphp
 
@@ -54,6 +74,12 @@
                         @endif
                     </span>
 
+                    @if($isAutoUnclosed)
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/80 text-amber-800 border border-amber-200">
+                        Otomatis • Data Sementara
+                    </span>
+                    @endif
+
                     <span class="text-[11px] font-mono text-slate-600 bg-black/5 px-2 py-0.5 rounded">
                         {{ \Carbon\Carbon::parse($selectedPeriod)->translatedFormat('F Y') }}
                         @if($selectedBu) • {{ strtoupper($selectedBu) }} @else • Konsolidasi Holding @endif
@@ -64,7 +90,11 @@
                 @if($hasNote)
                 <div class="pt-0.5">
                     <p class="text-xs sm:text-sm font-semibold text-slate-800 whitespace-pre-line leading-relaxed bg-white/80 p-2.5 rounded-xl border border-black/5 shadow-2xs">
-                        "{{ $periodNote->notes }}"
+                        @if($hasManualNote)
+                            "{{ $displayNoteText }}"
+                        @else
+                            {{ $displayNoteText }}
+                        @endif
                     </p>
                 </div>
                 @else
@@ -82,6 +112,11 @@
                     <i data-lucide="clock" class="w-3 h-3 text-slate-500"></i>
                     <span>{{ $periodNote->updated_at?->translatedFormat('d M Y, H:i') }}</span>
                 </p>
+                @elseif($isAutoUnclosed)
+                <p class="text-[11px] text-amber-800/80 flex items-center gap-1 pt-0.5">
+                    <i data-lucide="info" class="w-3 h-3 text-amber-700"></i>
+                    <span>Catatan otomatis sistem selama data laporan masih berstatus Sementara (otomatis hilang ketika laporan Closing resmi masuk).</span>
+                </p>
                 @endif
             </div>
         </div>
@@ -92,7 +127,7 @@
             <button type="button" onclick="togglePeriodNoteForm()"
                 class="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-xs font-bold transition flex items-center gap-1.5 shadow-2xs hover:shadow-xs cursor-pointer">
                 <i data-lucide="edit-3" class="w-3.5 h-3.5 text-[#ca8a04]"></i>
-                <span>{{ $hasNote || $periodNote ? 'Ubah Catatan & Status' : '+ Isi Catatan Closing' }}</span>
+                <span>{{ $hasManualNote || $periodNote ? 'Ubah Catatan & Status' : '+ Isi Catatan Closing' }}</span>
             </button>
             @endif
         </div>
