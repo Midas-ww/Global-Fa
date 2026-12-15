@@ -65,16 +65,16 @@ class TempImportService
             'mohala' => [
                 'code' => 'mohala',
                 'business_unit_code' => 'mohala',
-                'title' => 'Mohala Bakery (Kas Besar HO)',
-                'subtitle' => 'KAS BESAR HO MOHALA BAKERY.xlsx (+ Mutasi Bank Mba Vio menyusul)',
+                'title' => 'Mohala Bakery (Kas Besar + Bank)',
+                'subtitle' => 'KAS BESAR HO MOHALA BAKERY.xlsx + MUTASI REKENING gabungan Mba Vio (filter otomatis Mohala)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
             'sangria' => [
                 'code' => 'sangria',
                 'business_unit_code' => 'sangria',
-                'title' => 'Sangria Resto (Kas Besar HO)',
-                'subtitle' => 'KAS BESAR HO SANGRIA RESTO.xlsx (+ Mutasi Bank Mba Vio menyusul)',
+                'title' => 'Sangria Resto (Kas Besar + Bank)',
+                'subtitle' => 'KAS BESAR HO SANGRIA RESTO.xlsx + MUTASI REKENING gabungan Mba Vio (otomatis skip IQOS)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -4135,9 +4135,7 @@ class TempImportService
             $name = $file['name'];
             $upperName = strtoupper($name);
 
-            $reader = IOFactory::createReaderForFile($path);
-            $reader->setReadDataOnly(true);
-            $sheetNames = $reader->listWorksheetNames($path);
+            $sheetNames = $this->getWorkbookSheetNames($path);
             $upperSheets = array_map(fn (string $s): string => strtoupper(trim($s)), $sheetNames);
 
             if (in_array('KAS BESAR', $upperSheets, true) && in_array('PENDAPATAN', $upperSheets, true)) {
@@ -4149,6 +4147,8 @@ class TempImportService
                     continue;
                 }
 
+                $reader = IOFactory::createReaderForFile($path);
+                $reader->setReadDataOnly(true);
                 $reader->setLoadSheetsOnly([
                     $sheetNames[array_search('PENDAPATAN', $upperSheets, true)],
                     $sheetNames[array_search('KAS BESAR', $upperSheets, true)],
@@ -4156,14 +4156,61 @@ class TempImportService
                 $ss = $reader->load($path);
 
                 $this->parseMbaVioKasBesarWorkbook($ss, $expectedUnitCode, $expectedEntityCode, $name, $targetPeriod, $dateFrom, $dateTo, $aggregated, $filesSummary, $info);
+
+                if (in_array('MUTASI BANK', $upperSheets, true)) {
+                    $hasBankMutation = true;
+                    $this->parseMbaVioTemplateBankSheet(
+                        $path,
+                        $sheetNames[array_search('MUTASI BANK', $upperSheets, true)],
+                        $expectedUnitCode,
+                        $expectedEntityCode,
+                        $name,
+                        $targetPeriod,
+                        $dateFrom,
+                        $dateTo,
+                        $aggregated,
+                        $filesSummary,
+                        $info,
+                        $warnings
+                    );
+                }
+            } elseif (in_array('MUTASI BANK', $upperSheets, true)) {
+                $hasBankMutation = true;
+                $this->parseMbaVioTemplateBankSheet(
+                    $path,
+                    $sheetNames[array_search('MUTASI BANK', $upperSheets, true)],
+                    $expectedUnitCode,
+                    $expectedEntityCode,
+                    $name,
+                    $targetPeriod,
+                    $dateFrom,
+                    $dateTo,
+                    $aggregated,
+                    $filesSummary,
+                    $info,
+                    $warnings
+                );
             } elseif (
                 str_contains($upperName, 'MUTASI')
                 || str_contains($upperName, 'REKENING')
                 || str_contains($upperName, 'BANK')
-                || collect($upperSheets)->contains(fn (string $s): bool => str_contains($s, 'BCA') || str_contains($s, 'MANDIRI') || str_contains($s, 'SINARMAS'))
+                || collect($upperSheets)->contains(fn (string $s): bool => str_contains($s, 'BCA') || str_contains($s, 'SIMAS') || str_contains($s, 'DANAMON'))
             ) {
                 $hasBankMutation = true;
-                $this->handleMbaVioBankMutationPlaceholder($name, $expectedEntityCode, $filesSummary, $warnings);
+                $this->parseMbaVioBankMutationWorkbook(
+                    $path,
+                    $sheetNames,
+                    $expectedUnitCode,
+                    $expectedEntityCode,
+                    $name,
+                    $targetPeriod,
+                    $dateFrom,
+                    $dateTo,
+                    $aggregated,
+                    $filesSummary,
+                    $info,
+                    $warnings
+                );
             } else {
                 $warnings[] = "File '{$name}' tidak dikenali sebagai KAS BESAR HO {$expectedEntityCode} maupun Mutasi Bank Mba Vio dan dilewati.";
             }
@@ -4301,19 +4348,704 @@ class TempImportService
     }
 
     /**
-     * Hook khusus Mutasi Bank gabungan Mba Vio (filter khusus unit target & skip IQOS) — siap diisi saat contoh file tersedia.
+     * Ekstrak Mutasi Rekening gabungan Mba Vio (Sangria, Mohala, & IQOS) secara selektif untuk satu unit target.
      *
+     * @param  array<int, string>  $sheetNames
+     * @param  array<string, array<string, mixed>>  $aggregated
      * @param  array<int, string>  $filesSummary
+     * @param  array<int, string>  $info
      * @param  array<int, string>  $warnings
      */
-    protected function handleMbaVioBankMutationPlaceholder(
+    protected function parseMbaVioBankMutationWorkbook(
+        string $filePath,
+        array $sheetNames,
+        string $unitCode,
+        string $entityCode,
         string $filename,
-        string $expectedEntityCode,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated,
         array &$filesSummary,
+        array &$info,
         array &$warnings
     ): void {
-        $filesSummary[] = "{$filename}: Mutasi Bank {$expectedEntityCode} (wadah siap — menunggu aturan kolom/pemisah unit Mba Vio)";
-        $warnings[] = "File '{$filename}' terdeteksi sebagai Mutasi Bank Mba Vio. Parser otomatis filter transaksi {$expectedEntityCode} (dan skip IQOS) belum aktif hingga format kolom file final dikonfirmasi.";
+        $bankSheets = $unitCode === 'mohala'
+            ? ['SIMAS M', 'NOBU M', 'BRI M', 'BTN M', 'CIMB M', 'BCA PT']
+            : ['BCA', 'DANAMON S', 'NOBU S', 'BRI S', 'BNI', 'MANDIRI', 'BTN S', 'CIMB S', 'BCA PT'];
+
+        $merchantSheets = $unitCode === 'mohala'
+            ? ['EDC & QR M', 'GOJEK M', 'GRAB M', 'SHOPEE M', 'QR NOBU M', 'EDC&QR BRI M', 'EDC&QR CIMB M', 'EDC BNI M']
+            : ['EDC&QR', 'GRAB', 'SHOPEE', 'GOJEK S', 'QR DANAMON S', 'EDC & QR BRI S', 'QR NOBU S', 'EDC BNI S', 'EDC&QR CIMB S', 'EDC, QR MANDIRI', 'EDC', 'QR MANDIRI'];
+
+        $sheetLookup = [];
+        foreach ($sheetNames as $sn) {
+            $sheetLookup[strtoupper(trim($sn))] = $sn;
+        }
+
+        $stats = [
+            'included_tx' => 0,
+            'mdr_total' => 0.0,
+            'cogs_total' => 0.0,
+            'opex_total' => 0.0,
+            'other_rev_total' => 0.0,
+            'other_inc_total' => 0.0,
+            'skipped_iqos' => 0,
+            'skipped_other_unit' => 0,
+            'skipped_non_pnl' => 0,
+            'skipped_prior_period' => 0,
+            'active_sheets' => [],
+        ];
+
+        $indonesianMonths = [
+            'JAN' => 1, 'FEB' => 2, 'MAR' => 3, 'APR' => 4, 'MEI' => 5, 'MAY' => 5,
+            'JUN' => 6, 'JUL' => 7, 'AGT' => 8, 'AGU' => 8, 'AUG' => 8,
+            'SEP' => 9, 'OKT' => 10, 'OCT' => 10, 'NOV' => 11, 'DES' => 12, 'DEC' => 12,
+        ];
+        $targetMonthNum = $dateFrom->month;
+
+        foreach ($bankSheets as $upperTarget) {
+            if (! isset($sheetLookup[$upperTarget])) {
+                continue;
+            }
+            $actualSheet = $sheetLookup[$upperTarget];
+            $this->parseMbaVioBankSheetRows(
+                $filePath,
+                $actualSheet,
+                $upperTarget,
+                $unitCode,
+                $entityCode,
+                $filename,
+                $targetPeriod,
+                $dateFrom,
+                $dateTo,
+                $indonesianMonths,
+                $targetMonthNum,
+                $aggregated,
+                $stats
+            );
+        }
+
+        foreach ($merchantSheets as $upperTarget) {
+            if (! isset($sheetLookup[$upperTarget])) {
+                continue;
+            }
+            $actualSheet = $sheetLookup[$upperTarget];
+            $this->parseMbaVioMerchantFeeSheet(
+                $filePath,
+                $actualSheet,
+                $upperTarget,
+                $unitCode,
+                $entityCode,
+                $filename,
+                $targetPeriod,
+                $dateFrom,
+                $dateTo,
+                $aggregated,
+                $stats
+            );
+        }
+
+        $activeLabel = ! empty($stats['active_sheets']) ? implode(', ', array_unique($stats['active_sheets'])) : '-';
+        $filesSummary[] = "{$filename} [Mutasi Bank {$entityCode}]: {$stats['included_tx']} transaksi P&L "
+            ."(sheet aktif: {$activeLabel}) — Omset Lain-lain Rp ".number_format($stats['other_rev_total'], 0, ',', '.')
+            .' | Belanja/COGS Rp '.number_format($stats['cogs_total'], 0, ',', '.')
+            .' | Biaya Bank/Opex/MDR Rp '.number_format($stats['opex_total'] + $stats['mdr_total'], 0, ',', '.').'.';
+
+        $notesParts = [];
+        if ($stats['skipped_iqos'] > 0) {
+            $notesParts[] = "{$stats['skipped_iqos']} transaksi IQOS dilewati";
+        }
+        if ($stats['skipped_other_unit'] > 0) {
+            $notesParts[] = "{$stats['skipped_other_unit']} baris unit lain/silang dilewati";
+        }
+        if ($stats['skipped_non_pnl'] > 0) {
+            $notesParts[] = "{$stats['skipped_non_pnl']} pelunasan hutang bulan lalu/aset/pemindahan dilewati";
+        }
+        if ($stats['skipped_prior_period'] > 0) {
+            $notesParts[] = "{$stats['skipped_prior_period']} piutang bulan sebelumnya dilewati";
+        }
+        if (! empty($notesParts)) {
+            $info[] = "{$filename} ({$entityCode}): ".implode('; ', $notesParts).'.';
+        }
+
+        if ($stats['included_tx'] === 0) {
+            $warnings[] = "Tidak ditemukan transaksi P&L {$entityCode} pada rentang {$dateFrom->format('d/m/Y')}–{$dateTo->format('d/m/Y')} di '{$filename}'.";
+        }
+    }
+
+    /**
+     * Stream satu sheet rekening bank pada Mutasi Bank Mba Vio dan petakan transaksi P&L milik unit target.
+     *
+     * @param  array<string, int>  $indonesianMonths
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, mixed>  $stats
+     */
+    protected function parseMbaVioBankSheetRows(
+        string $filePath,
+        string $actualSheet,
+        string $upperSheet,
+        string $unitCode,
+        string $entityCode,
+        string $filename,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array $indonesianMonths,
+        int $targetMonthNum,
+        array &$aggregated,
+        array &$stats
+    ): void {
+        $colMap = null;
+        $sheetUsed = false;
+
+        $this->readWorkbookSheetRows($filePath, $actualSheet, function (array $row, int $rowNum) use (
+            &$colMap,
+            &$sheetUsed,
+            &$aggregated,
+            &$stats,
+            $actualSheet,
+            $upperSheet,
+            $unitCode,
+            $filename,
+            $targetPeriod,
+            $dateFrom,
+            $dateTo,
+            $indonesianMonths,
+            $targetMonthNum
+        ): bool {
+            if ($rowNum > 5 && $colMap === null) {
+                return false;
+            }
+
+            if ($colMap === null) {
+                $upper = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $joined = implode('|', $upper);
+                if (str_contains($joined, 'TANGGAL') && (str_contains($joined, 'DEBIT') || str_contains($joined, 'KREDIT'))) {
+                    $detected = [];
+                    foreach ($upper as $idx => $h) {
+                        if ($h === 'TANGGAL' && ! isset($detected['date'])) {
+                            $detected['date'] = (int) $idx;
+                        } elseif (str_contains($h, 'KETERANGAN') && ! isset($detected['ket'])) {
+                            $detected['ket'] = (int) $idx;
+                        } elseif (str_contains($h, 'SETORAN TANGGAL')) {
+                            $detected['setoran_tgl'] = (int) $idx;
+                        } elseif ($h === 'TYPE') {
+                            $detected['type'] = (int) $idx;
+                        } elseif ($h === 'DEBIT' || $h === 'DEBET') {
+                            $detected['out'] = (int) $idx;
+                        } elseif ($h === 'KREDIT') {
+                            $detected['in'] = (int) $idx;
+                        }
+                    }
+
+                    if (isset($detected['date'], $detected['out'], $detected['in'])) {
+                        $colMap = $detected;
+                    }
+                }
+
+                return true;
+            }
+
+            $dt = $this->parseFlexibleDate($row[$colMap['date']] ?? null);
+            if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                return true;
+            }
+
+            $in = $this->cleanNumeric($row[$colMap['in']] ?? 0);
+            $out = $this->cleanNumeric($row[$colMap['out']] ?? 0);
+            if ($in < 0.001 && $out < 0.001) {
+                return true;
+            }
+
+            $ket = strtoupper(trim((string) ($row[$colMap['ket'] ?? 1] ?? '')));
+            $setoranTgl = strtoupper(trim((string) ($row[$colMap['setoran_tgl'] ?? 2] ?? '')));
+            $typeColIdx = $colMap['type'] ?? null;
+            $typeVal = $typeColIdx !== null ? strtoupper(trim((string) ($row[$typeColIdx] ?? ''))) : '';
+            $subTypeIdx = $upperSheet === 'BRI S' ? 4 : ($typeColIdx !== null ? $typeColIdx + 1 : 4);
+            $subType = strtoupper(trim((string) ($row[$subTypeIdx] ?? '')));
+
+            // Pada BRI S, kolom D menyimpan Pendapatan/Biaya dan kolom E menyimpan IQOS/Sangria
+            if ($upperSheet === 'BRI S') {
+                $typeVal = strtoupper(trim((string) ($row[3] ?? '')));
+            }
+
+            $fullText = "{$ket} {$setoranTgl} {$typeVal} {$subType}";
+            if (str_contains($fullText, 'IQOS')
+                || str_contains($fullText, 'ILLUMA')
+                || str_contains($fullText, 'SAMPOERNA')
+                || str_contains($fullText, 'MC RESELLER')
+            ) {
+                $stats['skipped_iqos']++;
+
+                return true;
+            }
+
+            // BRI S kini didominasi IQOS; untuk Sangria hanya terima baris yang eksplisit ditandai SANGRIA (bukan transfer reseller tak bertipe)
+            if ($upperSheet === 'BRI S' && $typeVal !== 'SANGRIA' && $subType !== 'SANGRIA') {
+                $stats['skipped_iqos']++;
+
+                return true;
+            }
+
+            // Pisahkan mutasi silang antar unit pada BCA & BCA PT
+            if ($upperSheet === 'BCA') {
+                if ($typeVal === '+-' || str_contains($fullText, 'MOHALA')) {
+                    $stats['skipped_other_unit']++;
+
+                    return true;
+                }
+            } elseif ($upperSheet === 'BCA PT') {
+                if ($unitCode === 'mohala') {
+                    if ($typeVal === 'SANGRIA' || str_contains($fullText, 'SANGRIA')) {
+                        $stats['skipped_other_unit']++;
+
+                        return true;
+                    }
+                    if ($typeVal === 'MOHALA') {
+                        $stats['skipped_non_pnl']++;
+
+                        return true;
+                    }
+                } else {
+                    if ($typeVal === 'MOHALA' || $typeVal === 'LAIN - LAIN' || $typeVal === 'LAIN-LAIN' || $typeVal === 'BIAYA') {
+                        $stats['skipped_other_unit']++;
+
+                        return true;
+                    }
+                }
+            }
+
+            $effType = $typeVal;
+            if ($effType === '' && ($upperSheet === 'NOBU M' || $upperSheet === 'NOBU S')) {
+                if (str_contains($ket, 'BUNGA') || str_contains($ket, 'ADMIN') || str_contains($ket, 'PAJAK')) {
+                    $effType = 'BIAYA';
+                }
+            }
+
+            // Lewati setoran harian/POS (sudah tercatat di Kas Besar PENDAPATAN), pemindahan antar bank, hutang bulan lalu, aset, piutang
+            if (in_array($effType, ['PENDAPATAN', 'EDC', 'QR', 'GRAB', 'GOJEK', 'SHOPEE', 'SHOPEEFOOD', 'TRANSFER', 'BAYAR HUTANG', 'INVENTARIS', 'PIUTANG', '+-'], true)
+                || str_contains($effType, 'PEMINDAHAN')
+                || str_contains($setoranTgl, 'PEMINDAHAN')
+                || ($effType === '' && $in > 0 && ! str_contains($ket, 'BUNGA'))
+            ) {
+                $stats['skipped_non_pnl']++;
+
+                return true;
+            }
+
+            // Saring piutang omset lain-lain bulan sebelumnya pada SIMAS M (mis. kolom I = 'Okt' pada November)
+            $periodTag = strtoupper(trim((string) ($row[8] ?? '')));
+            if (($effType === 'LAIN-LAIN' || $effType === 'LAIN - LAIN')
+                && isset($indonesianMonths[$periodTag])
+                && $indonesianMonths[$periodTag] !== $targetMonthNum
+            ) {
+                $stats['skipped_prior_period']++;
+
+                return true;
+            }
+
+            $notes = "Mutasi Bank {$actualSheet}: {$filename}";
+            $matched = false;
+
+            if ($unitCode === 'mohala') {
+                if ($effType === 'BELANJA' && $out > 0.001) {
+                    $this->addAggregated($aggregated, 'mohala', 'MOHALA', $targetPeriod, 'pnl', 'cogs', '5001', 'Pembelian Bahan Mohala (Mutasi Bank)', $out, $notes);
+                    $stats['cogs_total'] += $out;
+                    $matched = true;
+                } elseif (($effType === 'LAIN-LAIN' || $effType === 'LAIN - LAIN') && $in > 0.001) {
+                    $this->addAggregated($aggregated, 'mohala', 'MOHALA', $targetPeriod, 'pnl', 'revenue', '4003', 'Omset Lain-lain Mohala (Mutasi Bank)', $in, $notes);
+                    $stats['other_rev_total'] += $in;
+                    $matched = true;
+                } elseif ($effType === 'BIAYA') {
+                    if ($out > 0.001) {
+                        [$code, $accName] = match (true) {
+                            str_contains($fullText, 'TABUNGAN THR') => ['6005', 'Biaya Tabungan THR 2027'],
+                            str_contains($fullText, 'LISTRIK') => ['6002', 'Biaya Listrik'],
+                            str_contains($fullText, 'GAJI') => ['6001', 'Biaya Gaji'],
+                            default => ['6003', 'Biaya Lain2 Mohala (Mutasi Bank)'],
+                        };
+                        $this->addAggregated($aggregated, 'mohala', 'MOHALA', $targetPeriod, 'pnl', 'opex', $code, $accName, $out, $notes);
+                        $stats['opex_total'] += $out;
+                        $matched = true;
+                    } elseif ($in > 0.001) {
+                        if (str_contains($ket, 'BUNGA') || str_contains($ket, 'INTEREST')) {
+                            $this->addAggregated($aggregated, 'mohala', 'MOHALA', $targetPeriod, 'pnl', 'other_income', '9001', 'Pendapatan Bunga & Lain-lain Mohala', $in, $notes);
+                            $stats['other_inc_total'] += $in;
+                        } else {
+                            $this->addAggregated($aggregated, 'mohala', 'MOHALA', $targetPeriod, 'pnl', 'opex', '6003', 'Biaya Lain2 Mohala (Mutasi Bank)', -$in, $notes);
+                            $stats['opex_total'] -= $in;
+                        }
+                        $matched = true;
+                    }
+                }
+            } else {
+                if (in_array($effType, ['GUDANG', 'BAHAN BAKU', 'MBA ULIL', 'BELANJA'], true) && $out > 0.001) {
+                    $this->addAggregated($aggregated, 'sangria', 'SANGRIA', $targetPeriod, 'pnl', 'cogs', '5001', 'Belanja Gudang & Bahan (Mutasi Bank Sangria)', $out, $notes);
+                    $stats['cogs_total'] += $out;
+                    $matched = true;
+                } elseif (($effType === 'LAIN-LAIN' || $effType === 'LAIN - LAIN') && $in > 0.001) {
+                    if (str_contains($fullText, 'SOUND SYSTEM')) {
+                        $this->addAggregated($aggregated, 'sangria', 'SANGRIA', $targetPeriod, 'pnl', 'other_income', '9002', 'Pendapatan Lain-lain Sangria', $in, $notes);
+                        $stats['other_inc_total'] += $in;
+                    } else {
+                        $this->addAggregated($aggregated, 'sangria', 'SANGRIA', $targetPeriod, 'pnl', 'revenue', '4002', 'Omset Lain-lain Sangria (Mutasi Bank)', $in, $notes);
+                        $stats['other_rev_total'] += $in;
+                    }
+                    $matched = true;
+                } elseif ($effType === 'BIAYA' || ($upperSheet === 'BRI S' && $out > 0.001)) {
+                    if ($out > 0.001) {
+                        [$code, $accName] = match (true) {
+                            str_contains($fullText, 'BPJS KS') || str_contains($fullText, 'BPJS KESEHATAN') => ['6002', 'Biaya BPJS Kesehatan'],
+                            str_contains($fullText, 'BPJS TK') || str_contains($fullText, 'KETENAGAKERJAAN') => ['6003', 'Biaya BPJS Ketenagakerjaan'],
+                            str_contains($fullText, 'LISTRIK') => ['6004', 'Biaya Listrik'],
+                            str_contains($fullText, 'INTERNET') => ['6005', 'Biaya Internet'],
+                            str_contains($fullText, 'GAJI') => ['6001', 'Biaya Gaji'],
+                            str_contains($fullText, 'TABUNGAN THR') => ['6009', 'Biaya Tabungan THR 2027'],
+                            str_contains($fullText, 'SEWA') => ['6010', 'Biaya Sewa Tempat'],
+                            default => ['6006', 'Biaya Lain - Lain (Mutasi Bank Sangria)'],
+                        };
+                        $this->addAggregated($aggregated, 'sangria', 'SANGRIA', $targetPeriod, 'pnl', 'opex', $code, $accName, $out, $notes);
+                        $stats['opex_total'] += $out;
+                        $matched = true;
+                    } elseif ($in > 0.001) {
+                        if (str_contains($ket, 'BUNGA') || str_contains($ket, 'INTEREST')) {
+                            $this->addAggregated($aggregated, 'sangria', 'SANGRIA', $targetPeriod, 'pnl', 'other_income', '9002', 'Pendapatan Lain-lain Sangria', $in, $notes);
+                            $stats['other_inc_total'] += $in;
+                        } else {
+                            $this->addAggregated($aggregated, 'sangria', 'SANGRIA', $targetPeriod, 'pnl', 'opex', '6006', 'Biaya Lain - Lain (Mutasi Bank Sangria)', -$in, $notes);
+                            $stats['opex_total'] -= $in;
+                        }
+                        $matched = true;
+                    }
+                }
+            }
+
+            if ($matched) {
+                $stats['included_tx']++;
+                $sheetUsed = true;
+            }
+
+            return true;
+        });
+
+        if ($sheetUsed) {
+            $stats['active_sheets'][] = $actualSheet;
+        }
+    }
+
+    /**
+     * Stream sheet EDC/QR/Gojek/Grab/Shopee Mba Vio untuk mengekstrak potongan biaya admin/MDR non-IQOS.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, mixed>  $stats
+     */
+    protected function parseMbaVioMerchantFeeSheet(
+        string $filePath,
+        string $actualSheet,
+        string $upperSheet,
+        string $unitCode,
+        string $entityCode,
+        string $filename,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated,
+        array &$stats
+    ): void {
+        $colMap = null;
+        $sheetFeeTotal = 0.0;
+        $sheetFeeCount = 0;
+        $isGojekSheet = str_contains($upperSheet, 'GOJEK');
+
+        $this->readWorkbookSheetRows($filePath, $actualSheet, function (array $row, int $rowNum) use (
+            &$colMap,
+            &$sheetFeeTotal,
+            &$sheetFeeCount,
+            &$stats,
+            $isGojekSheet,
+            $dateFrom,
+            $dateTo
+        ): bool {
+            if ($rowNum > 5 && $colMap === null) {
+                return false;
+            }
+
+            if ($colMap === null) {
+                $upper = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $joined = implode('|', $upper);
+                if (str_contains($joined, 'KETERANGAN') || (str_contains($joined, 'TANGGAL') && str_contains($joined, 'DEBIT'))) {
+                    $detected = ['date' => 0, 'ket' => 1, 'setoran' => 2, 'masuk' => 3, 'debit' => 4, 'kredit' => 5];
+                    foreach ($upper as $idx => $h) {
+                        if ($h === 'TANGGAL') {
+                            $detected['date'] = (int) $idx;
+                        } elseif (str_contains($h, 'KETERANGAN')) {
+                            $detected['ket'] = (int) $idx;
+                        } elseif (str_contains($h, 'SETORAN')) {
+                            $detected['setoran'] = (int) $idx;
+                        } elseif (str_contains($h, 'MASUK BANK')) {
+                            $detected['masuk'] = (int) $idx;
+                        } elseif ($h === 'DEBIT' || $h === 'DEBET') {
+                            $detected['debit'] = (int) $idx;
+                        } elseif ($h === 'KREDIT') {
+                            $detected['kredit'] = (int) $idx;
+                        }
+                    }
+                    $colMap = $detected;
+                }
+
+                return true;
+            }
+
+            $dt = $this->parseFlexibleDate($row[$colMap['date']] ?? null);
+            if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                return true;
+            }
+
+            $ket = strtoupper(trim((string) ($row[$colMap['ket']] ?? '')));
+            $setoran = strtoupper(trim((string) ($row[$colMap['setoran']] ?? '')));
+            if (str_contains($ket, 'IQOS') || str_contains($setoran, 'IQOS')) {
+                $stats['skipped_iqos']++;
+
+                return true;
+            }
+
+            $fee = 0.0;
+            if (str_contains($ket, 'BIAYA') || str_contains($setoran, 'BIAYA')) {
+                $fee = abs($this->cleanNumeric($row[$colMap['debit']] ?? 0));
+            } elseif ($isGojekSheet) {
+                $masuk = $this->cleanNumeric($row[$colMap['masuk']] ?? 0);
+                $kredit = $this->cleanNumeric($row[$colMap['kredit']] ?? 0);
+                if ($masuk > 0.001 && $kredit > $masuk + 0.001) {
+                    $fee = round($kredit - $masuk, 2);
+                }
+            }
+
+            if ($fee > 0.001) {
+                $sheetFeeTotal += $fee;
+                $sheetFeeCount++;
+            }
+
+            return true;
+        });
+
+        if ($sheetFeeTotal > 0.001) {
+            $opexCode = $unitCode === 'mohala' ? '6004' : '6007';
+            $this->addAggregated(
+                $aggregated,
+                $unitCode,
+                $entityCode,
+                $targetPeriod,
+                'pnl',
+                'opex',
+                $opexCode,
+                'Biaya EDC Grab dll',
+                round($sheetFeeTotal, 2),
+                "Biaya MDR/Admin {$actualSheet}: {$filename}"
+            );
+            $stats['mdr_total'] += $sheetFeeTotal;
+            $stats['included_tx'] += $sheetFeeCount;
+            $stats['active_sheets'][] = $actualSheet;
+        }
+    }
+
+    /**
+     * Ekstrak sheet MUTASI BANK dari Template Keuangan Mba Vio (mulai Desember 2026) per unit.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<int, string>  $filesSummary
+     * @param  array<int, string>  $info
+     * @param  array<int, string>  $warnings
+     */
+    protected function parseMbaVioTemplateBankSheet(
+        string $filePath,
+        string $actualSheet,
+        string $unitCode,
+        string $entityCode,
+        string $filename,
+        string $targetPeriod,
+        Carbon $dateFrom,
+        Carbon $dateTo,
+        array &$aggregated,
+        array &$filesSummary,
+        array &$info,
+        array &$warnings
+    ): void {
+        $colMap = null;
+        $includedTx = 0;
+        $skippedNonPnl = 0;
+        $skippedPrior = 0;
+        $skippedIqos = 0;
+        $cogsTotal = 0.0;
+        $opexTotal = 0.0;
+        $otherRevTotal = 0.0;
+
+        $this->readWorkbookSheetRows($filePath, $actualSheet, function (array $row, int $rowNum) use (
+            &$colMap,
+            &$includedTx,
+            &$skippedNonPnl,
+            &$skippedPrior,
+            &$skippedIqos,
+            &$cogsTotal,
+            &$opexTotal,
+            &$otherRevTotal,
+            &$aggregated,
+            $unitCode,
+            $entityCode,
+            $filename,
+            $targetPeriod,
+            $dateFrom,
+            $dateTo
+        ): bool {
+            if ($rowNum > 10 && $colMap === null) {
+                return false;
+            }
+
+            if ($colMap === null) {
+                $upper = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                $joined = implode('|', $upper);
+                if (str_contains($joined, 'TANGGAL') && str_contains($joined, 'JENIS TRANSAKSI')) {
+                    $detected = ['date' => 0, 'bank' => 1, 'ket' => 2, 'jenis' => 3, 'in' => 4, 'out' => 5, 'periode_asal' => 6];
+                    foreach ($upper as $idx => $h) {
+                        if ($h === 'TANGGAL') {
+                            $detected['date'] = (int) $idx;
+                        } elseif (str_contains($h, 'REKENING')) {
+                            $detected['bank'] = (int) $idx;
+                        } elseif (str_contains($h, 'URAIAN')) {
+                            $detected['ket'] = (int) $idx;
+                        } elseif (str_contains($h, 'JENIS TRANSAKSI')) {
+                            $detected['jenis'] = (int) $idx;
+                        } elseif (str_contains($h, 'UANG MASUK')) {
+                            $detected['in'] = (int) $idx;
+                        } elseif (str_contains($h, 'UANG KELUAR')) {
+                            $detected['out'] = (int) $idx;
+                        } elseif (str_contains($h, 'UNTUK PERIODE')) {
+                            $detected['periode_asal'] = (int) $idx;
+                        }
+                    }
+                    $colMap = $detected;
+                }
+
+                return true;
+            }
+
+            $dt = $this->parseFlexibleDate($row[$colMap['date']] ?? null);
+            if (! $dt || $dt->lt($dateFrom) || $dt->gt($dateTo)) {
+                return true;
+            }
+
+            $in = $this->cleanNumeric($row[$colMap['in']] ?? 0);
+            $out = $this->cleanNumeric($row[$colMap['out']] ?? 0);
+            if ($in < 0.001 && $out < 0.001) {
+                return true;
+            }
+
+            $bank = strtoupper(trim((string) ($row[$colMap['bank']] ?? '')));
+            $ket = strtoupper(trim((string) ($row[$colMap['ket']] ?? '')));
+            $jenis = strtoupper(trim((string) ($row[$colMap['jenis']] ?? '')));
+            $asal = strtoupper(trim((string) ($row[$colMap['periode_asal']] ?? '')));
+
+            if (str_contains("{$bank} {$ket} {$jenis}", 'IQOS')) {
+                $skippedIqos++;
+
+                return true;
+            }
+
+            if (str_contains($asal, 'SEBELUMNYA') || str_contains($asal, 'PIUTANG LALU')) {
+                $skippedPrior++;
+
+                return true;
+            }
+
+            if (str_starts_with($jenis, 'SETORAN POS')
+                || str_starts_with($jenis, 'BAYAR HUTANG')
+                || str_starts_with($jenis, 'PEMINDAHAN')
+                || str_starts_with($jenis, 'BELI ASET')
+            ) {
+                $skippedNonPnl++;
+
+                return true;
+            }
+
+            $notes = "Template Mutasi Bank {$entityCode}: {$filename}";
+            $matched = false;
+
+            if ($jenis === 'OMSET LAIN-LAIN' && $in > 0.001) {
+                $revCode = $unitCode === 'sangria' ? '4002' : '4003';
+                $revName = $unitCode === 'sangria' ? 'Omset Lain-lain Sangria (Mutasi Bank)' : 'Omset Lain-lain Mohala (Mutasi Bank)';
+                $this->addAggregated($aggregated, $unitCode, $entityCode, $targetPeriod, 'pnl', 'revenue', $revCode, $revName, $in, $notes);
+                $otherRevTotal += $in;
+                $matched = true;
+            } elseif ((str_contains($jenis, 'BELANJA BAHAN') || str_contains($jenis, 'GUDANG')) && $out > 0.001) {
+                $cogsName = $unitCode === 'sangria' ? 'Belanja Gudang & Bahan (Mutasi Bank Sangria)' : 'Pembelian Bahan Mohala (Mutasi Bank)';
+                $this->addAggregated($aggregated, $unitCode, $entityCode, $targetPeriod, 'pnl', 'cogs', '5001', $cogsName, $out, $notes);
+                $cogsTotal += $out;
+                $matched = true;
+            } elseif ($jenis === 'PENDAPATAN BUNGA BANK' && $in > 0.001) {
+                $incCode = $unitCode === 'sangria' ? '9002' : '9001';
+                $incName = $unitCode === 'sangria' ? 'Pendapatan Lain-lain Sangria' : 'Pendapatan Bunga & Lain-lain Mohala';
+                $this->addAggregated($aggregated, $unitCode, $entityCode, $targetPeriod, 'pnl', 'other_income', $incCode, $incName, $in, $notes);
+                $matched = true;
+            } elseif ($out > 0.001 || ($in > 0.001 && str_contains($jenis, 'BIAYA'))) {
+                $amount = $out > 0.001 ? $out : -$in;
+                if ($unitCode === 'sangria') {
+                    [$code, $accName] = match (true) {
+                        $jenis === 'BIAYA GAJI' => ['6001', 'Biaya Gaji'],
+                        $jenis === 'BIAYA BPJS KESEHATAN' => ['6002', 'Biaya BPJS Kesehatan'],
+                        $jenis === 'BIAYA BPJS KETENAGAKERJAAN' => ['6003', 'Biaya BPJS Ketenagakerjaan'],
+                        $jenis === 'BIAYA LISTRIK' => ['6004', 'Biaya Listrik'],
+                        $jenis === 'BIAYA INTERNET' => ['6005', 'Biaya Internet'],
+                        str_contains($jenis, 'BIAYA EDC') => ['6007', 'Biaya EDC Grab dll'],
+                        $jenis === 'BIAYA TABUNGAN THR' => ['6009', 'Biaya Tabungan THR 2027'],
+                        $jenis === 'BIAYA SEWA TEMPAT' => ['6010', 'Biaya Sewa Tempat'],
+                        default => ['6006', 'Biaya Lain - Lain (Mutasi Bank Sangria)'],
+                    };
+                } else {
+                    [$code, $accName] = match (true) {
+                        $jenis === 'BIAYA GAJI' => ['6001', 'Biaya Gaji'],
+                        $jenis === 'BIAYA LISTRIK' => ['6002', 'Biaya Listrik'],
+                        str_contains($jenis, 'BIAYA EDC') => ['6004', 'Biaya EDC Grab dll'],
+                        $jenis === 'BIAYA TABUNGAN THR' => ['6005', 'Biaya Tabungan THR 2027'],
+                        default => ['6003', 'Biaya Lain2 Mohala (Mutasi Bank)'],
+                    };
+                }
+
+                $this->addAggregated($aggregated, $unitCode, $entityCode, $targetPeriod, 'pnl', 'opex', $code, $accName, $amount, $notes);
+                $opexTotal += $amount;
+                $matched = true;
+            }
+
+            if ($matched) {
+                $includedTx++;
+            }
+
+            return true;
+        });
+
+        if ($colMap === null) {
+            $warnings[] = "Header sheet '{$actualSheet}' pada '{$filename}' tidak terbaca.";
+
+            return;
+        }
+
+        $filesSummary[] = "{$filename} [Template Bank {$entityCode}]: {$includedTx} transaksi P&L — Omset Lain-lain Rp "
+            .number_format($otherRevTotal, 0, ',', '.')
+            .' | Belanja/COGS Rp '.number_format($cogsTotal, 0, ',', '.')
+            .' | Opex Rp '.number_format($opexTotal, 0, ',', '.').'.';
+
+        $notesParts = [];
+        if ($skippedIqos > 0) {
+            $notesParts[] = "{$skippedIqos} baris IQOS dilewati";
+        }
+        if ($skippedPrior > 0) {
+            $notesParts[] = "{$skippedPrior} piutang bulan sebelumnya dilewati";
+        }
+        if ($skippedNonPnl > 0) {
+            $notesParts[] = "{$skippedNonPnl} setoran POS/bayar hutang/pemindahan/aset dilewati";
+        }
+        if (! empty($notesParts)) {
+            $info[] = "{$filename} ({$entityCode} Bank): ".implode('; ', $notesParts).'.';
+        }
     }
 
     /**

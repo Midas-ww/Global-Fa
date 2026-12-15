@@ -552,13 +552,13 @@ const TEMP_MODE_HINTS = {
     },
     mohala: {
         multi: true,
-        headline: 'Pilih KAS BESAR HO MOHALA BAKERY.xlsx (+ opsional Mutasi Bank Mba Vio)',
-        hint: 'Mengambil omset harian sheet PENDAPATAN & biaya non-transfer KAS BESAR; wadah Mutasi Bank siap menyusul'
+        headline: 'Pilih KAS BESAR HO MOHALA BAKERY.xlsx + MUTASI REKENING gabungan Mba Vio',
+        hint: 'Mengambil omset PENDAPATAN, biaya KAS BESAR, serta Omset Lain-lain/Belanja/Biaya Bank/MDR Mohala (otomatis filter unit Mohala & skip Sangria/IQOS)'
     },
     sangria: {
         multi: true,
-        headline: 'Pilih KAS BESAR HO SANGRIA RESTO.xlsx (+ opsional Mutasi Bank Mba Vio)',
-        hint: 'Mengambil omset harian sheet PENDAPATAN, belanja Mba Ulil (COGS), & biaya KAS BESAR; wadah Mutasi Bank siap menyusul'
+        headline: 'Pilih KAS BESAR HO SANGRIA RESTO.xlsx + MUTASI REKENING gabungan Mba Vio',
+        hint: 'Mengambil omset PENDAPATAN, belanja Gudang/Mba Ulil (COGS), & biaya Bank/BPJS/THR/MDR Sangria (otomatis skip 100% IQOS & Mohala)'
     },
     abc: {
         multi: true,

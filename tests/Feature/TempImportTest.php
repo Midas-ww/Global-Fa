@@ -499,27 +499,60 @@ class TempImportTest extends TestCase
         }, 'KAS BESAR HO SANGRIA RESTO.xlsx');
 
         $bankPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
-            $ws = $ss->getActiveSheet();
-            $ws->setTitle('BCA GABUNGAN');
-            $ws->fromArray(['Tgl', 'Keterangan', 'Debet', 'Kredit'], null, 'A1');
-        }, 'Mutasi Bank Mba Vio.xlsx');
+            $simasM = $ss->getActiveSheet();
+            $simasM->setTitle('SIMAS M');
+            $simasM->fromArray(['SINARMAS', 'Albertus', '00 3333 2017'], null, 'A1');
+            $simasM->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'Type', 'Signed', 'Debit', 'Kredit', 'Saldo', 'Periode'], null, 'A3');
+            $simasM->fromArray([46328, 'Hie Carolina', 'Kacang Jambu', 'Belanja', -551000, 551000, 0, 10000000, 'Nov'], null, 'A4');
+            $simasM->fromArray([46329, 'Albertus', 'Pemda Mohala', 'Biaya', -2133864, 2133864, 0, 7866136, 'Nov'], null, 'A5');
+            $simasM->fromArray([46330, 'Setoran Harian', 'Roti RS QIM', 'Lain-lain', 385500, 0, 385500, 8251636, 'Okt'], null, 'A6');
+            $simasM->fromArray([46331, 'Setoran Harian', 'Roti RS QIM', 'Lain-lain', 302000, 0, 302000, 8553636, 'Nov'], null, 'A7');
+            $simasM->fromArray([46335, 'Bambang Soegiharto', 'Gaji', 'Bayar Hutang', -12549992, 12549992, 0, 0, 'Nov'], null, 'A8');
+            $simasM->fromArray([46340, 'Credit Interest', 'Biaya Admin', 'Biaya', 3000, 0, 3000, 3000, 'Nov'], null, 'A9');
 
-        // 1. Kartu Mohala: file Sangria tertolak halus + Mutasi Bank memunculkan placeholder warning
+            $edcM = $ss->createSheet();
+            $edcM->setTitle('EDC & QR M');
+            $edcM->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'Masuk Bank', 'Debit', 'Kredit'], null, 'A2');
+            $edcM->fromArray([46328, 'Biaya QR', 'Biaya', 0, 25000, 0], null, 'A3');
+
+            $bcaPt = $ss->createSheet();
+            $bcaPt->setTitle('BCA PT');
+            $bcaPt->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'Type', 'Signed', 'Debit', 'Kredit'], null, 'A3');
+            $bcaPt->fromArray([46329, 'Monica Pratiwanggana', 'Roti KS Mart', 'Lain - lain', 1112400, 0, 1112400], null, 'A4');
+            $bcaPt->fromArray([46330, 'QR', '46329', 'Mohala', 300000, 0, 300000], null, 'A5');
+
+            $bca = $ss->createSheet();
+            $bca->setTitle('BCA');
+            $bca->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'Type', 'Signed', 'Debit', 'Kredit'], null, 'A3');
+            $bca->fromArray([46328, 'Fortune Jaya Makmur', 'Collata', 'Gudang', -2500000, 2500000, 0], null, 'A4');
+            $bca->fromArray([46330, 'Linggawati', 'BPJS KS Sangria', 'Biaya', -541704, 541704, 0], null, 'A5');
+            $bca->fromArray([46331, 'Bambang', 'Listrik', 'Bayar Hutang', -16547500, 16547500, 0], null, 'A6');
+
+            $briS = $ss->createSheet();
+            $briS->setTitle('BRI S');
+            $briS->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'D', 'E', 'F', 'Debit', 'Kredit'], null, 'A3');
+            $briS->fromArray([46332, 'Pembayaran BRIVA ke IQOS Partner', 'Pembelian IQOS', 'Pembayaran', 'IQOS', -15000000, 15000000, 0], null, 'A4');
+        }, 'MUTASI REKENING SANGRIA RESTO, MOHALA BAKERY & IQOS.xlsx');
+
+        // 1. Kartu Mohala: file Sangria tertolak halus + Mutasi Bank memisahkan transaksi Mohala saja
         $mohalaPreview = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
             'mode' => 'mohala',
             'period' => '2026-11',
             'files' => [
                 new UploadedFile($mohalaPath, 'KAS BESAR HO MOHALA BAKERY.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
                 new UploadedFile($sangriaPath, 'KAS BESAR HO SANGRIA RESTO.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
-                new UploadedFile($bankPath, 'Mutasi Bank Mba Vio.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($bankPath, 'MUTASI REKENING SANGRIA RESTO, MOHALA BAKERY & IQOS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
             ],
         ]);
 
         $mohalaPreview->assertOk()->assertJsonPath('preview.business_unit_code', 'mohala');
-        $this->assertEquals(7500000.0, $mohalaPreview->json('preview.summary.revenue'));
-        $this->assertEquals(150000.0, $mohalaPreview->json('preview.summary.opex'));
+        // Revenue = 7.500.000 (Kas Besar) + 302.000 (SIMAS M Nov, Okt 385.500 diskip) + 1.112.400 (BCA PT) = 8.914.400
+        $this->assertEquals(8914400.0, $mohalaPreview->json('preview.summary.revenue'));
+        $this->assertEquals(551000.0, $mohalaPreview->json('preview.summary.cogs'));
+        // Opex = 150.000 (Kas Besar) + 2.133.864 (Pemda) + 25.000 (MDR) = 2.308.864
+        $this->assertEquals(2308864.0, $mohalaPreview->json('preview.summary.opex'));
+        $this->assertEquals(3000.0, $mohalaPreview->json('preview.summary.other_income'));
         $this->assertStringContainsString('SANGRIA', implode(' ', $mohalaPreview->json('preview.warnings')));
-        $this->assertStringContainsString('Mutasi Bank Mba Vio', implode(' ', $mohalaPreview->json('preview.warnings')));
 
         $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
             'business_unit_code' => 'mohala',
@@ -528,19 +561,22 @@ class TempImportTest extends TestCase
             'records' => $mohalaPreview->json('preview.records'),
         ])->assertOk();
 
-        // 2. Kartu Sangria terpisah
+        // 2. Kartu Sangria terpisah dengan file mutasi bank gabungan yang sama (IQOS & Bayar Hutang otomatis diskip)
         $sangriaPreview = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
             'mode' => 'sangria',
             'period' => '2026-11',
             'files' => [
                 new UploadedFile($sangriaPath, 'KAS BESAR HO SANGRIA RESTO.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+                new UploadedFile($bankPath, 'MUTASI REKENING SANGRIA RESTO, MOHALA BAKERY & IQOS.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
             ],
         ]);
 
         $sangriaPreview->assertOk()->assertJsonPath('preview.business_unit_code', 'sangria');
         $this->assertEquals(14000000.0, $sangriaPreview->json('preview.summary.revenue'));
-        $this->assertEquals(2200000.0, $sangriaPreview->json('preview.summary.cogs'));
-        $this->assertEquals(180000.0, $sangriaPreview->json('preview.summary.opex'));
+        // COGS = 2.200.000 (Kas Besar) + 2.500.000 (Gudang BCA) = 4.700.000 (IQOS 15jt diskip!)
+        $this->assertEquals(4700000.0, $sangriaPreview->json('preview.summary.cogs'));
+        // Opex = 180.000 (Kas Besar) + 541.704 (BPJS KS BCA) = 721.704 (Listrik Bayar Hutang 16.547.500 diskip!)
+        $this->assertEquals(721704.0, $sangriaPreview->json('preview.summary.opex'));
 
         $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
             'business_unit_code' => 'sangria',
@@ -565,6 +601,44 @@ class TempImportTest extends TestCase
             'amount' => 2200000,
             'status' => 'running',
         ]);
+    }
+
+    public function test_mba_vio_all_in_one_template_parses_pendapatan_kas_besar_and_mutasi_bank_cleanly(): void
+    {
+        $decSerial = 46358; // 02/12/2026
+        $sangriaTplPath = $this->createTempXlsx(function (Spreadsheet $ss) use ($decSerial): void {
+            $wsPend = $ss->getActiveSheet();
+            $wsPend->setTitle('PENDAPATAN');
+            $wsPend->setCellValue('A1', 'TGL SETOR')->setCellValue('B1', 'SETORAN TGL')->setCellValue('T1', 'TOTAL')->setCellValue('U1', 'PENDAPATAN LAIN-LAIN');
+            $wsPend->setCellValue('A2', $decSerial)->setCellValue('B2', $decSerial)->setCellValue('T2', 12000000)->setCellValue('U2', 0);
+
+            $wsKas = $ss->createSheet();
+            $wsKas->setTitle('KAS BESAR');
+            $wsKas->fromArray(['TANGGAL', 'KETERANGAN', 'KATEGORI', 'DEBET (MASUK)', 'KREDIT (KELUAR)', 'SALDO'], null, 'A1');
+            $wsKas->fromArray([$decSerial, 'Belanja Pasar Harian', 'Belanja / Mba Ulil', 0, 1500000, 0], null, 'A2');
+
+            $wsBank = $ss->createSheet();
+            $wsBank->setTitle('MUTASI BANK');
+            $wsBank->fromArray(['Tanggal', 'Rekening Bank', 'Uraian Transaksi', 'Jenis Transaksi', 'Uang Masuk (Rp)', 'Uang Keluar (Rp)', 'Untuk Periode', 'Catatan Tambahan'], null, 'A4');
+            $wsBank->fromArray([$decSerial, 'BCA 238 1622 888', 'Transfer QR POS', 'Setoran POS Harian (Sudah di PENDAPATAN)', 5000000, 0, 'Bulan Berjalan', ''], null, 'A5');
+            $wsBank->fromArray([$decSerial, 'BCA 238 1622 888', 'Catur Berkat Toffin', 'Belanja Bahan / Gudang (HPP)', 0, 800000, 'Bulan Berjalan', ''], null, 'A6');
+            $wsBank->fromArray([$decSerial, 'BCA 238 1622 888', 'BPJS TK Des', 'Biaya BPJS Ketenagakerjaan', 0, 1100000, 'Bulan Berjalan', ''], null, 'A7');
+            $wsBank->fromArray([$decSerial, 'BCA 238 1622 888', 'MDR QRIS', 'Biaya EDC / QR / Grab / Shopee', 0, 45000, 'Bulan Berjalan', ''], null, 'A8');
+            $wsBank->fromArray([$decSerial, 'BCA 238 1622 888', 'Bayar Listrik Nov', 'Bayar Hutang Bulan Lalu', 0, 16500000, 'Bulan Sebelumnya (Piutang Lalu)', ''], null, 'A9');
+            $wsBank->fromArray([$decSerial, 'Danamon 7700 216 117', 'Bunga Bank', 'Pendapatan Bunga Bank', 25000, 0, 'Bulan Berjalan', ''], null, 'A10');
+        }, 'TEMPLATE KEUANGAN DESEMBER 2026 SANGRIA RESTO.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('sangria', [
+            ['path' => $sangriaTplPath, 'name' => basename($sangriaTplPath)],
+        ], ['period' => '2026-12']);
+
+        $this->assertEquals(12000000.0, $preview['summary']['revenue']);
+        $this->assertEquals(2300000.0, $preview['summary']['cogs']);
+        $this->assertEquals(1145000.0, $preview['summary']['opex']);
+        $this->assertEquals(25000.0, $preview['summary']['other_income']);
+        $this->assertEmpty($preview['warnings']);
+
+        @unlink($sangriaTplPath);
     }
 
     public function test_fmcg_supports_multiple_semicolon_delimited_uid_extract_files(): void
