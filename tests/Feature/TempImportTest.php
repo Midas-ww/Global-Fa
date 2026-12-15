@@ -1935,6 +1935,358 @@ class TempImportTest extends TestCase
         @unlink($extraBankPath);
     }
 
+    public function test_dkk_builds_temp_balance_sheet_from_carry_forward_audit_and_bank(): void
+    {
+        foreach ([
+            ['category' => 'asset', 'account_code' => '1001', 'account_name' => 'Kas Kasir', 'amount' => 1000000],
+            ['category' => 'asset', 'account_code' => '1004', 'account_name' => 'Bank BCA an Ivan Devianto', 'amount' => 50000000],
+            ['category' => 'asset', 'account_code' => '1014', 'account_name' => 'Stok Gudang', 'amount' => 4000000],
+            ['category' => 'asset', 'account_code' => '1015', 'account_name' => 'Stok Bar & Dapur & Gelato', 'amount' => 6000000],
+            ['category' => 'liability', 'account_code' => '2001', 'account_name' => 'Hutang Gaji', 'amount' => 5000000],
+            ['category' => 'equity', 'account_code' => '3001', 'account_name' => 'Laba ditahan', 'amount' => 56000000],
+        ] as $row) {
+            GlobalFinancialRecord::create(array_merge($row, [
+                'business_unit_code' => 'dkk',
+                'entity_code' => 'DKK',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]));
+        }
+
+        $kasirPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('kas kasir');
+            $ws->fromArray([46327, 'pemasukan', 8000000, 0], null, 'A2');
+        }, 'Kas Kasir DKK.xlsx');
+
+        $auditPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $gudang = $ss->getActiveSheet();
+            $gudang->setTitle('STOK GUDANG DKK');
+            $gudang->fromArray(['Gula', 1, 2, 3, 20000, 20000, 150, 150], null, 'B7'); // 3,000,000
+
+            $kitchen = $ss->createSheet();
+            $kitchen->setTitle('STOK KITCHEN');
+            $kitchen->fromArray(['Daging', 1, 2, 3, 4, 8000000], null, 'B6'); // 8,000,000
+
+            $kasKasir = $ss->createSheet();
+            $kasKasir->setTitle('KAS KASIR');
+            $kasKasir->setCellValue('D40', 'Total Phisik Uang');
+            $kasKasir->setCellValue('K40', 1500000);
+        }, 'Laporan Hasil Audit DKK Cafe 1 Desember 2026.xlsx');
+
+        $bankPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Ivan D. BCA (581)');
+            $ws->fromArray(['Tgl.', 'Keterangan', 'Kategori', 'Debit', 'Kredit', 'Saldo'], null, 'A4');
+            $ws->fromArray([46330, 'Gaji Oktober', 'Gaji Oktober', 0, 5000000, 52500000], null, 'A5');
+            $ws->fromArray([46335, 'Listrik Nov', 'Biaya', 0, 2000000, 50500000], null, 'A6');
+        }, 'Mutasi Bank DKK.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('dkk', [
+            ['path' => $kasirPath, 'name' => 'Kas Kasir DKK.xlsx'],
+            ['path' => $auditPath, 'name' => 'Laporan Hasil Audit DKK Cafe 1 Desember 2026.xlsx'],
+            ['path' => $bankPath, 'name' => 'Mutasi Bank DKK.xlsx'],
+        ], ['period' => '2026-11']);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet')->keyBy('account_code');
+        $this->assertEquals(1500000.0, (float) $bs['1001']['amount']);
+        $this->assertEquals(50500000.0, (float) $bs['1004']['amount']);
+        $this->assertEquals(3000000.0, (float) $bs['1014']['amount']);
+        $this->assertEquals(8000000.0, (float) $bs['1015']['amount']);
+        $this->assertEquals(0.0, (float) ($bs->get('2001')['amount'] ?? 0.0));
+        // P&L: 8M rev - (-1M stock adj = +1M cogs adj) -> 8M + 1M - 2M = 7M net profit
+        $this->assertEquals(7000000.0, (float) $bs['3099']['amount']);
+
+        @unlink($kasirPath);
+        @unlink($auditPath);
+        @unlink($bankPath);
+    }
+
+    public function test_mba_vio_builds_temp_balance_sheet_with_cash_bank_payables_and_prior_ar(): void
+    {
+        foreach ([
+            ['category' => 'asset', 'account_code' => '1002', 'account_name' => 'Kas Setoran HO', 'amount' => 3000000],
+            ['category' => 'asset', 'account_code' => '1003', 'account_name' => 'Bank Sinarmas an Albertus Adrian D', 'amount' => 34000000],
+            ['category' => 'asset', 'account_code' => '1004', 'account_name' => 'Bank BCA an PT MJAB', 'amount' => 48000000],
+            ['category' => 'asset', 'account_code' => '1010', 'account_name' => 'Pendapatan Lain-lain belum masuk Bank', 'amount' => 1250000],
+            ['category' => 'liability', 'account_code' => '2005', 'account_name' => 'Hutang Gaji', 'amount' => 12500000],
+            ['category' => 'liability', 'account_code' => '2007', 'account_name' => 'Hutang Belanja Gudang Sangria', 'amount' => 9500000],
+            ['category' => 'liability', 'account_code' => '2008', 'account_name' => 'Hutang Omset Penjualan to Sangria', 'amount' => 5800000],
+            ['category' => 'equity', 'account_code' => '3005', 'account_name' => 'Laba 2025', 'amount' => 58450000],
+        ] as $row) {
+            GlobalFinancialRecord::create(array_merge($row, [
+                'business_unit_code' => 'mohala',
+                'entity_code' => 'MOHALA',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]));
+        }
+
+        $kbPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $pend = $ss->getActiveSheet();
+            $pend->setTitle('PENDAPATAN');
+            $pend->fromArray(['TGL SETOR', 'SETORAN TGL', 'CASH', 'JUMLAH'], null, 'A1');
+            $pend->setCellValue('B2', 46328);
+            $pend->setCellValue('Q2', 10000000);
+
+            $kas = $ss->createSheet();
+            $kas->setTitle('KAS BESAR');
+            $kas->fromArray(['TANGGAL', 'KETERANGAN', 'KATEGORI', 'DEBET', 'KREDIT', 'SALDO'], null, 'A1');
+            $kas->fromArray([46330, 'Biaya Gas', 'Biaya', 0, 500000, 4200000], null, 'A2');
+        }, 'KAS BESAR HO MOHALA BAKERY.xlsx');
+
+        $bankPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $simas = $ss->getActiveSheet();
+            $simas->setTitle('SIMAS M');
+            $simas->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'Type', 'Selisih', 'Debit', 'Kredit', 'Saldo', 'Bulan'], null, 'A3');
+            $simas->fromArray([46329, 'Setoran Harian', 'Roti RS QIM', 'Lain-lain', 400000, 0, 400000, 34400000, 'Okt'], null, 'A4');
+            $simas->fromArray([46346, 'Bambang', 'Gaji', 'Bayar Hutang', -12500000, 12500000, 0, 21900000, ''], null, 'A5');
+            $simas->fromArray([46346, 'Adrian', 'Pembayaran Ke Sangria', 'Bayar Hutang', -15300000, 15300000, 0, 6600000, ''], null, 'A6');
+
+            $bcaPt = $ss->createSheet();
+            $bcaPt->setTitle('BCA PT');
+            $bcaPt->fromArray(['Tanggal', 'Keterangan', 'Setoran Tanggal', 'Type', 'Selisih', 'Debit', 'Kredit'], null, 'A3');
+            $bcaPt->fromArray([46335, 'Widya', 'Roti RS Hermina', 'LAIN - LAIN', 2000000, 0, 2000000], null, 'A4');
+        }, 'MUTASI REKENING SANGRIA RESTO, MOHALA BAKERY & IQOS.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('mohala', [
+            ['path' => $kbPath, 'name' => 'KAS BESAR HO MOHALA BAKERY.xlsx'],
+            ['path' => $bankPath, 'name' => 'MUTASI REKENING SANGRIA RESTO, MOHALA BAKERY & IQOS.xlsx'],
+        ], ['period' => '2026-11']);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet')->keyBy('account_code');
+        $this->assertEquals(4200000.0, (float) $bs['1002']['amount']);
+        $this->assertEquals(6600000.0, (float) $bs['1003']['amount']);
+        $this->assertEquals(50000000.0, (float) $bs['1004']['amount']);
+        $this->assertEquals(850000.0, (float) $bs['1010']['amount']); // 1,250,000 - 400,000 Okt
+        $this->assertEquals(0.0, (float) ($bs->get('2005')['amount'] ?? 0.0));
+        $this->assertEquals(0.0, (float) ($bs->get('2007')['amount'] ?? 0.0));
+        $this->assertEquals(0.0, (float) ($bs->get('2008')['amount'] ?? 0.0));
+        // P&L: 10M + 2M - 500k = 11.5M
+        $this->assertEquals(11500000.0, (float) $bs['3099']['amount']);
+
+        @unlink($kbPath);
+        @unlink($bankPath);
+    }
+
+    public function test_aqua_builds_balanced_temp_balance_sheet_from_dbe_and_bku(): void
+    {
+        foreach ([
+            ['category' => 'asset', 'account_code' => 'A.2', 'account_name' => 'Kas Di Bank', 'amount' => 100000000],
+            ['category' => 'asset', 'account_code' => 'B.1', 'account_name' => 'Piutang Dagang Outlet', 'amount' => 200000000],
+            ['category' => 'asset', 'account_code' => 'G.1', 'account_name' => 'Fixed Asset dan Penyusutannya', 'amount' => 500000000],
+            ['category' => 'liability', 'account_code' => 'I', 'account_name' => 'Hutang Pajak', 'amount' => 50000000],
+            ['category' => 'equity', 'account_code' => null, 'account_name' => 'Retained Earning', 'amount' => 700000000],
+            ['category' => 'equity', 'account_code' => null, 'account_name' => 'Current Year income/(losses)', 'amount' => 50000000],
+        ] as $row) {
+            GlobalFinancialRecord::create(array_merge($row, [
+                'business_unit_code' => 'aqua',
+                'entity_code' => 'MJS',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]));
+        }
+
+        $dbePath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['Id_Do', 'Tanggal_DO', 'szSTATUS', 'DPP', 'Pajak', 'Tipe_ItemOrder'], null, 'A1');
+            $ws->fromArray(['DO-1', '05/11/2026', 'Applied', 100000000, 11000000, 'JUAL'], null, 'A2');
+            $ws->fromArray(['DO-2', '06/11/2026', 'Applied', 10000000, 1100000, 'RETUR'], null, 'A3');
+        }, 'DBE NOV 2026.xlsx');
+
+        $bkuPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Sheet');
+            $ws->fromArray(['szDocStatus', 'dtmDoc', 'BKU', 'szAccountId', 'decAmount', 'NAMA_TRANSAKSI'], null, 'A1');
+            $ws->fromArray(['Applied', 46331, 'IN', '130112', -95000000, 'PIUTANG DAGANG DIRECT TUNAI'], null, 'A2');
+            $ws->fromArray(['Applied', 46332, 'OUT', '821001', 25000000, 'GAJI DAN TUNJANGAN'], null, 'A3');
+            $ws->fromArray(['Applied', 46333, 'OUT', '310801', 8000000, 'PPN TERUTANG'], null, 'A4');
+            $ws->fromArray(['Applied', 46334, 'OUT', '822006', 4000000, 'PEMBELIAN INVENTARIS'], null, 'A5');
+        }, '11. BKU - BTU MJS NOV 2026.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('aqua', [
+            ['path' => $dbePath, 'name' => 'DBE NOV 2026.xlsx'],
+            ['path' => $bkuPath, 'name' => '11. BKU - BTU MJS NOV 2026.xlsx'],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet');
+        $byCode = $bs->keyBy('account_code');
+        $curIncome = $bs->firstWhere('account_name', 'Current Year income/(losses)');
+
+        // A.2 = 100M + 95M - (25M + 8M + 4M) = 158M
+        $this->assertEquals(158000000.0, (float) $byCode['A.2']['amount']);
+        // B.1 = 200M + (90M DPP + 9.9M PPN) - 95M = 204.9M
+        $this->assertEquals(204900000.0, (float) $byCode['B.1']['amount']);
+        // G.1 = 500M + 4M = 504M
+        $this->assertEquals(504000000.0, (float) $byCode['G.1']['amount']);
+        // I = 50M + 9.9M - 8M = 51.9M
+        $this->assertEquals(51900000.0, (float) $byCode['I']['amount']);
+        // Equity Current Year Income = 50M + (90M - 25M = 65M) = 115M
+        $this->assertEquals(115000000.0, (float) $curIncome['amount']);
+
+        // Harus balance tepat 0 selisih antara Aktiva vs (Kewajiban + Ekuitas)
+        $diff = (float) $preview['summary']['asset'] - ((float) $preview['summary']['liability'] + (float) $preview['summary']['equity']);
+        $this->assertEqualsWithDelta(0.0, $diff, 0.01);
+
+        @unlink($dbePath);
+        @unlink($bkuPath);
+    }
+
+    public function test_fmcg_parses_biaya_mjp_detail_bank_book_kas_kecil_and_builds_partial_balance_sheet(): void
+    {
+        $octSeed = [
+            ['asset', 'A.1', 'Kas Kecil di Depo', 5000000.0],
+            ['asset', 'A.3', 'Kas Di Bank', 100000000.0],
+            ['asset', 'B.1', 'Piutang Dagang Outlet', 200000000.0],
+            ['asset', 'B.4', 'Piutang Klaim', 1000000.0],
+            ['asset', 'D', 'Harta Lancar Lainnya', 10000000.0],
+            ['asset', 'D', 'Harta Tetap & Penyusutannya', 500000000.0],
+            ['liability', 'E', 'Hutang Dagang', 300000000.0],
+            ['liability', 'F', 'Hutang Pajak', 50000000.0],
+            ['liability', 'G', 'Hutang Lanccar Lainnya', 166000000.0],
+            ['equity', null, 'Current year income (nett)', 100000000.0],
+            ['equity', null, 'Less: Prive', -20000000.0],
+            ['equity', null, 'Retained Earning', 220000000.0],
+        ];
+        foreach ($octSeed as [$cat, $code, $name, $amt]) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => 'fmcg',
+                'entity_code' => 'MJP',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'category' => $cat,
+                'account_code' => $code,
+                'account_name' => $name,
+                'amount' => $amt,
+                'status' => 'final',
+                'source_type' => 'excel_closing',
+            ]);
+        }
+
+        $uidPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['DISTID;INVNUMBER;BILLING TYPE;INVDATE;GSV;DISCOUNT;TAX'], null, 'A1');
+            $ws->fromArray(['15342449;INV01;SALES INVOICE;2026-11-10;100000000;0;11000000'], null, 'A2');
+        }, 'UID Extract NOV BANYUMAS.xlsx');
+
+        $biayaDetailPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $pmg = $ss->getActiveSheet();
+            $pmg->setTitle('PMG');
+            $pmg->fromArray(['Description', '2026-10-01', '2026-11-01'], null, 'A1');
+            $pmg->fromArray(['Biaya gaji & tunjangan tetap', 10000000, 15000000], null, 'A2');
+            $pmg->fromArray(['Biaya depresiasi Kendaraan oprasional', 5000000, 5000000], null, 'A3');
+            $pmg->fromArray(['TOTAL', 15000000, 20000000], null, 'A4');
+
+            $kbm = $ss->createSheet();
+            $kbm->setTitle('KEBUMEN');
+            $kbm->fromArray(['Description', '2026-10-01', '2026-11-01'], null, 'A1');
+            $kbm->fromArray(['Biaya THR', 0, 3000000], null, 'A2');
+        }, 'BIAYA MJP JAN-NOV 2026.xlsx');
+
+        $legacyCostPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Nov 2026');
+            $ws->fromArray(['LAPORAN BIAYA HARIAN NOVEMBER 2026'], null, 'A1');
+            $ws->fromArray(['KEBUMEN', null], null, 'A2');
+            $ws->fromArray(['Gaji Staff', 99999999], null, 'A3');
+        }, 'LAPORAN BIAYA NOV MJP.xlsx');
+
+        $kasKecilPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Sheet1');
+            $ws->fromArray(['TANGGAL', 'TRANSAKSI', 'NOPOL', 'SALES', 'DROPING', 'KET', 'KREDIT', 'DEBIT', 'SALDO KAS'], null, 'A2');
+            $ws->setCellValue('I3', 5000000);
+            $ws->fromArray([46329, 'KAS MASUK', null, null, null, null, 2000000, 0, '=I3+G4-H4'], null, 'A4');
+            $ws->fromArray([46330, 'PARKIR', null, null, null, null, 0, 3500000, '=I4+G5-H5'], null, 'A5');
+        }, 'KAS KECIL KBM NOVEMBER 2026.xlsx');
+
+        $bankBookPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $hint = $ss->getActiveSheet();
+            $hint->setTitle('Jurnal Hint');
+            $hint->fromArray(['Hint'], null, 'A1');
+
+            $bca = $ss->createSheet();
+            $bca->setTitle('BCA118');
+            $bca->fromArray(['Date', 'Desc. 1', 'Desc. 2', 'Dr.', 'Cr.', 'Balance', 'Categories', 'Depo', 'Account No.'], null, 'A5');
+            $bca->fromArray([null, 'Beg Balance', null, null, null, 100000000], null, 'A6');
+            $bca->fromArray([46330, 'setor penjualan', 'sales', 80000000, 0, null, 'Sales Cash Book', 'BMG'], null, 'A7');
+            $bca->fromArray([46331, 'transfer antar bank', 'cit', 10000000, 0, null, 'Cash in Transit', 'HO'], null, 'A8');
+            $bca->fromArray([46331, 'transfer antar bank', 'cit', 0, 10000000, null, 'Cash in Transit', 'HO'], null, 'A9');
+            $bca->fromArray([46332, 'bms bayar uli', 'hutang dagang uli bms', 0, 60000000, null, 'Ops Cost', 'BMG'], null, 'A10');
+            $bca->fromArray([46333, 'ppn mjp', 'pajak mjp', 0, 10000000, null, 'Ops Cost', 'HO'], null, 'A11');
+            $bca->fromArray([46333, 'pph 25', 'pajak mjp', 0, 2000000, null, 'Ops Cost', 'HO'], null, 'A12');
+            $bca->fromArray([46333, 'stp denda ppn', 'pajak mjp', 0, 500000, null, 'Ops Cost', 'HO'], null, 'A13');
+            $bca->fromArray([46334, 'gaji staff okt', 'hutang biaya pml', 0, 5000000, null, 'Ops Cost', 'PMG'], null, 'A14');
+            $bca->fromArray([46335, 'cicilan hutang mjs', 'hutang kpd mjs', 0, 4000000, null, 'Ops Cost', 'KBM'], null, 'A15');
+            $bca->fromArray([46336, 'pinjaman hut owner', 'danamon flexi', 20000000, 0, null, 'Ops Cost', 'HO'], null, 'A16');
+            $bca->fromArray([46337, 'cicilan armada', 'advance fixed asset', 0, 8000000, null, 'Ops Cost', 'HO'], null, 'A17');
+            $bca->fromArray([46338, 'prive pak adri', 'prive pak adri', 0, 3000000, null, 'Ops Cost', 'HO'], null, 'A18');
+            $bca->fromArray([46339, 'bunga hut owner', 'biaya bunga kepada owner', 0, 1000000, null, 'Ops Cost', 'HO'], null, 'A19');
+            $bca->fromArray([46340, 'jasa konsul', 'jasa biaya profesional', 0, 500000, null, 'Ops Cost', 'HO'], null, 'A20');
+            $bca->fromArray([46341, 'klaim pop', 'piutang klaim', 200000, 0, null, 'Other', 'KBM'], null, 'A21');
+            $bca->fromArray([46342, 'bunga bank', 'pendapatan lain2', 400000, 0, null, 'Bank activities', 'HO'], null, 'A22');
+            $bca->fromArray([46342, 'pajak bank', 'pendapatan lain2', 0, 80000, null, 'Bank activities', 'HO'], null, 'A23');
+            $bca->fromArray([46343, 'pemindahan gaji pml', 'gaji ops mjp pml', 0, 15000000, null, 'Ops Cost', 'PMG'], null, 'A24');
+        }, '2026 11 MJP Bank Book.xlsx');
+
+        $service = app(TempImportService::class);
+        $preview = $service->previewTempImport('fmcg', [
+            ['path' => $uidPath, 'name' => 'UID Extract NOV BANYUMAS.xlsx'],
+            ['path' => $biayaDetailPath, 'name' => 'BIAYA MJP JAN-NOV 2026.xlsx'],
+            ['path' => $legacyCostPath, 'name' => 'LAPORAN BIAYA NOV MJP.xlsx'],
+            ['path' => $kasKecilPath, 'name' => 'KAS KECIL KBM NOVEMBER 2026.xlsx'],
+            ['path' => $bankBookPath, 'name' => '2026 11 MJP Bank Book.xlsx'],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        // P&L: Revenue = 100M; OPEX = 20M(PMG) + 3M(KBM) + 500k(STP HO) + 500k(Prof HO) = 24M (99.999M legacy skipped!)
+        // Other Income = 400k; Other Expense = 80k + 1M = 1.08M; Net Profit = 100M - 24M + 0.4M - 1.08M = 75.32M
+        $this->assertEquals(100000000.0, (float) $preview['summary']['revenue']);
+        $this->assertEquals(24000000.0, (float) $preview['summary']['opex']);
+        $this->assertEquals(400000.0, (float) $preview['summary']['other_income']);
+        $this->assertEquals(1080000.0, (float) $preview['summary']['other_expense']);
+        $this->assertEqualsWithDelta(75320000.0, (float) $preview['summary']['net_profit'], 0.01);
+
+        $pmlGaji = collect($preview['records'])->first(fn (array $r): bool => $r['entity_code'] === 'PML_GT' && $r['account_code'] === '6000-01-001');
+        $this->assertNotNull($pmlGaji);
+        $this->assertEquals(15000000.0, (float) $pmlGaji['amount']);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet');
+        $byName = $bs->keyBy('account_name');
+
+        // A.1 = 3.5M, A.3 = 91.52M, B.1 = 200M + (111M - 80M) = 231M, B.4 = 1M - 0.2M = 0.8M
+        // D Harta Lancar Lainnya = 10M + 2M = 12M, D Harta Tetap = 500M + 8M - 5M = 503M
+        $this->assertEquals(3500000.0, (float) $byName['Kas Kecil di Depo']['amount']);
+        $this->assertEquals(91520000.0, (float) $byName['Kas Di Bank']['amount']);
+        $this->assertEquals(231000000.0, (float) $byName['Piutang Dagang Outlet']['amount']);
+        $this->assertEquals(800000.0, (float) $byName['Piutang Klaim']['amount']);
+        $this->assertEquals(12000000.0, (float) $byName['Harta Lancar Lainnya']['amount']);
+        $this->assertEquals(503000000.0, (float) $byName['Harta Tetap & Penyusutannya']['amount']);
+
+        // E = 300M - 60M = 240M, F = 50M + 11M - 10M = 51M, G = 166M + 20M - 5M - 4M = 177M
+        // Less: Prive = -20M - 3M = -23M, Current year income (nett) = 100M + 75.32M = 175.32M
+        $this->assertEquals(240000000.0, (float) $byName['Hutang Dagang']['amount']);
+        $this->assertEquals(51000000.0, (float) $byName['Hutang Pajak']['amount']);
+        $this->assertEquals(177000000.0, (float) $byName['Hutang Lanccar Lainnya']['amount']);
+        $this->assertEquals(-23000000.0, (float) $byName['Less: Prive']['amount']);
+        $this->assertEquals(175320000.0, (float) $byName['Current year income (nett)']['amount']);
+
+        $commit = $service->commitTempRecords('fmcg', $preview['records'], 'Bundle Unilever NOV 2026');
+        $this->assertGreaterThan(0, $commit['records_inserted']);
+        $this->assertEquals(91520000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'fmcg')->where('entity_code', 'MJP')->where('period', '2026-11-01')->where('account_code', 'A.3')->value('amount'));
+
+        @unlink($uidPath);
+        @unlink($biayaDetailPath);
+        @unlink($legacyCostPath);
+        @unlink($kasKecilPath);
+        @unlink($bankBookPath);
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

@@ -614,6 +614,7 @@ class TempImportService
         $hasDbe = false;
         $hasBku = false;
         $periodsFound = [];
+        $aquaBsByPeriod = [];
 
         foreach ($files as $file) {
             $path = $file['path'];
@@ -639,6 +640,7 @@ class TempImportService
                     &$aggregated,
                     &$stats,
                     &$periodsFound,
+                    &$aquaBsByPeriod,
                     $cDate,
                     $cTipe,
                     $cStatus,
@@ -684,10 +686,15 @@ class TempImportService
                     if ($tipe === 'RETUR') {
                         $stats['retur']++;
                         $val = -abs($dpp);
+                        $taxVal = -abs($tax);
                         $this->addAggregated($aggregated, 'aqua', 'MJS', $rowPeriod, 'pnl', 'revenue', '4000-01-002', 'Retur Penjualan AQUA (DPP Sementara)', $val, "DBE: {$name}");
+                        $aquaBsByPeriod[$rowPeriod]['dbe_dpp'] = ($aquaBsByPeriod[$rowPeriod]['dbe_dpp'] ?? 0.0) + $val;
+                        $aquaBsByPeriod[$rowPeriod]['dbe_tax'] = ($aquaBsByPeriod[$rowPeriod]['dbe_tax'] ?? 0.0) + $taxVal;
                     } else {
                         $stats['jual']++;
                         $this->addAggregated($aggregated, 'aqua', 'MJS', $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan AQUA (DPP Sementara)', $dpp, "DBE: {$name}");
+                        $aquaBsByPeriod[$rowPeriod]['dbe_dpp'] = ($aquaBsByPeriod[$rowPeriod]['dbe_dpp'] ?? 0.0) + $dpp;
+                        $aquaBsByPeriod[$rowPeriod]['dbe_tax'] = ($aquaBsByPeriod[$rowPeriod]['dbe_tax'] ?? 0.0) + $tax;
                     }
                     $stats['total_tax'] += $tax;
                 }, $targetSheetName);
@@ -720,6 +727,7 @@ class TempImportService
                     &$aggregated,
                     &$stats,
                     &$periodsFound,
+                    &$aquaBsByPeriod,
                     $cStatus,
                     $cDate,
                     $cBku,
@@ -738,10 +746,6 @@ class TempImportService
                     }
 
                     $bkuType = $cBku !== null ? strtoupper(trim((string) ($row[$cBku] ?? ''))) : 'OUT';
-                    if ($bkuType !== 'OUT') {
-                        return;
-                    }
-
                     $rowPeriod = $targetPeriod;
                     if ($cDate !== null && isset($row[$cDate]) && $row[$cDate] !== '') {
                         $dt = $this->parseFlexibleDate($row[$cDate]);
@@ -757,6 +761,22 @@ class TempImportService
                     $accName = trim((string) ($row[$cNama] ?? 'Biaya Operasional BKU'));
                     $upperAccName = strtoupper($accName);
                     $amount = $this->cleanNumeric($row[$cAmount] ?? 0);
+
+                    if ($bkuType === 'IN') {
+                        if (str_starts_with($accId, '1301') || str_contains($upperAccName, 'PIUTANG DAGANG')) {
+                            $collected = abs($amount);
+                            if ($collected >= 0.01) {
+                                $aquaBsByPeriod[$rowPeriod]['bku_ar_collected'] = ($aquaBsByPeriod[$rowPeriod]['bku_ar_collected'] ?? 0.0) + $collected;
+                            }
+                        }
+
+                        return;
+                    }
+
+                    if ($bkuType !== 'OUT') {
+                        return;
+                    }
+
                     if (abs($amount) < 0.01) {
                         return;
                     }
@@ -765,6 +785,7 @@ class TempImportService
                     if ($accId === '822006' || str_contains($upperAccName, 'PEMBELIAN INVENTARIS')) {
                         $stats['asset_skipped']++;
                         $stats['asset_amount'] += $amount;
+                        $aquaBsByPeriod[$rowPeriod]['bku_asset_paid'] = ($aquaBsByPeriod[$rowPeriod]['bku_asset_paid'] ?? 0.0) + $amount;
 
                         return;
                     }
@@ -773,6 +794,7 @@ class TempImportService
                     if (str_starts_with($accId, '3108') || str_contains($upperAccName, 'PPN TERUTANG') || str_contains($upperAccName, 'PPH PSL')) {
                         $stats['tax_skipped']++;
                         $stats['tax_amount'] += $amount;
+                        $aquaBsByPeriod[$rowPeriod]['bku_tax_paid'] = ($aquaBsByPeriod[$rowPeriod]['bku_tax_paid'] ?? 0.0) + $amount;
 
                         return;
                     }
@@ -781,6 +803,7 @@ class TempImportService
                     $periodsFound[$rowPeriod] = true;
                     $displayName = $accId !== '' ? "{$accId} - {$accName}" : $accName;
                     $this->addAggregated($aggregated, 'aqua', 'MJS', $rowPeriod, 'pnl', 'opex', $accId ?: null, $displayName, $amount, "BKUBTU: {$name}");
+                    $aquaBsByPeriod[$rowPeriod]['bku_opex_out'] = ($aquaBsByPeriod[$rowPeriod]['bku_opex_out'] ?? 0.0) + $amount;
                 }, $targetSheetName);
 
                 $sheetTag = $targetSheetName !== null ? " [sheet: {$targetSheetName}]" : '';
@@ -803,6 +826,12 @@ class TempImportService
             $warnings[] = 'File DBE tidak ikut diunggah pada batch ini — hanya Biaya Operasional (BKUBTU) yang diperbarui (Omset DBE yang sudah tersimpan tetap aman).';
         }
         $warnings[] = 'HPP (5000-01-001) & Gaji/Penyusutan HO tidak tersedia di DBE/BKUBTU, sehingga Laba Kotor sementara masih sebelum HPP.';
+
+        if ($hasDbe && $hasBku && ! empty($aggregated)) {
+            $this->appendAquaTempBalanceSheet($aggregated, $aquaBsByPeriod, $warnings);
+        } elseif (! empty($aggregated)) {
+            $info[] = 'Unggah DBE + BKU-BTU bersamaan bila ingin sistem menyusun Neraca Sementara AQUA (MJS) otomatis.';
+        }
 
         return [
             'mode' => 'aqua',
@@ -831,6 +860,30 @@ class TempImportService
         $datePeriodCache = [];
         $hasExtractFiles = false;
         $hasCostFiles = false;
+        $hasBiayaDetail = false;
+        $hasBankBook = false;
+        $hasKasKecil = false;
+        $depreciationTotal = 0.0;
+        $kasKecilClosing = 0.0;
+        $extractBrutoByPeriod = [];
+        $deferredCostReports = [];
+        $bankMeta = [
+            'active_sheets' => 0,
+            'beginning_bank_total' => 0.0,
+            'ending_bank_total' => 0.0,
+            'sales_cash_book' => 0.0,
+            'ap_uli_paid' => 0.0,
+            'tax_liability_paid' => 0.0,
+            'prepaid_tax_pph25' => 0.0,
+            'accrued_expense_paid' => 0.0,
+            'mjs_debt_paid' => 0.0,
+            'cicilan_mjs_net' => 0.0,
+            'owner_loan_delta' => 0.0,
+            'prive_paid' => 0.0,
+            'advance_fa_paid' => 0.0,
+            'piutang_klaim_received' => 0.0,
+            'bg_prepaid_paid' => 0.0,
+        ];
         $costWarnings = [];
 
         foreach ($files as $file) {
@@ -912,7 +965,7 @@ class TempImportService
                 $periodsFound[$rowPeriod] = true;
                 $entitiesFound[$rowEntity] = true;
                 if (! isset($periodTotals[$rowEntity][$rowPeriod])) {
-                    $periodTotals[$rowEntity][$rowPeriod] = ['sales' => 0.0, 'return' => 0.0, 'disc' => 0.0];
+                    $periodTotals[$rowEntity][$rowPeriod] = ['sales' => 0.0, 'return' => 0.0, 'disc' => 0.0, 'tax' => 0.0];
                 }
 
                 $isReturn = str_contains($billing, 'RETURN');
@@ -928,6 +981,7 @@ class TempImportService
                     $periodTotals[$rowEntity][$rowPeriod]['disc'] += ($isReturn ? abs($disc) : -abs($disc));
                 }
 
+                $periodTotals[$rowEntity][$rowPeriod]['tax'] += $tax;
                 $stats['total_tax'] += $tax;
             };
 
@@ -966,22 +1020,58 @@ class TempImportService
             if (! $usedFastInline) {
                 $headers = $this->readFirstRowHeaders($path);
                 $firstHeader = strtoupper(trim((string) ($headers[0] ?? '')));
+                $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
+                $headerJoined = implode('|', $upperHeaders);
+                $upperFilename = strtoupper($name);
 
                 if (str_contains($firstHeader, 'LAPORAN BIAYA')) {
-                    $costResult = $this->parseFmcgCostReportFile(
+                    $deferredCostReports[] = ['path' => $path, 'name' => $name];
+
+                    continue;
+                }
+
+                if (
+                    str_contains($upperFilename, 'KAS KECIL')
+                    || (! str_contains($headerJoined, 'INVNUMBER') && $this->looksLikeFmcgKasKecilFile($path))
+                ) {
+                    $kkBalance = $this->parseFmcgKasKecilWorkbook($path, $name, $filesSummary);
+                    $kasKecilClosing += $kkBalance;
+                    $hasKasKecil = true;
+                    $periodsFound[$targetPeriod] = true;
+
+                    continue;
+                }
+
+                if (
+                    str_contains($upperFilename, 'BANK BOOK')
+                    || (! str_contains($headerJoined, 'INVNUMBER') && $this->looksLikeFmcgBankBookFile($path))
+                ) {
+                    $this->parseFmcgBankBookWorkbook($path, $name, $targetPeriod, $aggregated, $periodsFound, $filesSummary, $bankMeta);
+                    $hasBankBook = true;
+
+                    continue;
+                }
+
+                if (
+                    str_contains($upperFilename, 'BIAYA MJP')
+                    || ($firstHeader === 'DESCRIPTION' && ! str_contains($headerJoined, 'INVNUMBER'))
+                ) {
+                    $detailResult = $this->parseFmcgBiayaDetailWorkbook(
                         $path,
                         $name,
                         $targetPeriod,
                         $filterTargetPeriod,
                         $aggregated,
                         $periodsFound,
-                        $filesSummary
+                        $filesSummary,
+                        $depreciationTotal
                     );
-                    if ($costResult['parsed']) {
+                    if ($detailResult['parsed']) {
+                        $hasBiayaDetail = true;
                         $hasCostFiles = true;
                     }
-                    if ($costResult['warning'] !== null) {
-                        $costWarnings[] = $costResult['warning'];
+                    if ($detailResult['warning'] !== null) {
+                        $costWarnings[] = $detailResult['warning'];
                     }
 
                     continue;
@@ -1018,6 +1108,11 @@ class TempImportService
                     if (abs($totals['disc']) >= 0.01) {
                         $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-003', 'Potongan Penjualan Unilever (Sementara)', $totals['disc'], "Data Extract: {$name}");
                     }
+                    if (! isset($extractBrutoByPeriod[$rowPeriod])) {
+                        $extractBrutoByPeriod[$rowPeriod] = ['net_sales' => 0.0, 'tax' => 0.0];
+                    }
+                    $extractBrutoByPeriod[$rowPeriod]['net_sales'] += ($totals['sales'] + $totals['return'] + $totals['disc']);
+                    $extractBrutoByPeriod[$rowPeriod]['tax'] += $totals['tax'];
                 }
             }
 
@@ -1026,24 +1121,77 @@ class TempImportService
             $filesSummary[] = "{$name}: {$stats['sales_rows']} baris penjualan normal, {$stats['return_rows']} baris retur (Entitas {$entityListLabel}).";
         }
 
-        if (empty($aggregated) && ! empty($costWarnings)) {
-            throw new \InvalidArgumentException(implode(' ', $costWarnings));
+        if (! empty($deferredCostReports)) {
+            if ($hasBiayaDetail) {
+                $skippedNames = implode(', ', array_column($deferredCostReports, 'name'));
+                $costWarnings[] = "File {$skippedNames} dilewati otomatis karena rincian biaya per COA dari BIAYA MJP JAN-NOV sudah diproses (mencegah dobel OPEX).";
+            } else {
+                foreach ($deferredCostReports as $costFile) {
+                    $costResult = $this->parseFmcgCostReportFile(
+                        $costFile['path'],
+                        $costFile['name'],
+                        $targetPeriod,
+                        $filterTargetPeriod,
+                        $aggregated,
+                        $periodsFound,
+                        $filesSummary
+                    );
+                    if ($costResult['parsed']) {
+                        $hasCostFiles = true;
+                    }
+                    if ($costResult['warning'] !== null) {
+                        $costWarnings[] = $costResult['warning'];
+                    }
+                }
+            }
         }
 
         $info = [];
+        $warnings = $costWarnings;
+
+        if ($hasBankBook || $hasKasKecil || $hasBiayaDetail) {
+            $bsPeriod = ! empty($periodsFound) ? array_key_first($periodsFound) : $targetPeriod;
+            $this->appendFmcgTempBalanceSheet(
+                $aggregated,
+                $bsPeriod,
+                [
+                    'has_extract' => $hasExtractFiles,
+                    'has_bank_book' => $hasBankBook,
+                    'has_kas_kecil' => $hasKasKecil,
+                    'has_biaya_detail' => $hasBiayaDetail,
+                    'depreciation_total' => $depreciationTotal,
+                    'kas_kecil_closing' => $kasKecilClosing,
+                    'extract_bruto' => $extractBrutoByPeriod[$bsPeriod] ?? ['net_sales' => 0.0, 'tax' => 0.0],
+                    'bank' => $bankMeta,
+                ],
+                $warnings
+            );
+        }
+
+        if (empty($aggregated) && ! empty($warnings)) {
+            throw new \InvalidArgumentException(implode(' ', $warnings));
+        }
+
         if ($hasExtractFiles) {
             $info[] = 'Omset dihitung dari GSV & Discount (sebelum Tax) dan otomatis dipetakan ke masing-masing kode depo (BMG, RDK, PKL, PML_GT, PWT, PWJ, WLR, KBM). Total PPN pada gabungan file ini sebesar Rp '.number_format($totalTaxAll, 0, ',', '.').' tidak masuk ke P&L.';
         }
-        if ($hasCostFiles) {
+        if ($hasBiayaDetail) {
+            $info[] = 'Biaya Operasional & Depresiasi per COA dibaca dari workbook BIAYA MJP per depo (termasuk penyusutan aset Rp '.number_format($depreciationTotal, 0, ',', '.').').';
+        } elseif ($hasCostFiles) {
             $info[] = 'Laporan Biaya MJP dibaca per depo (PML_GT, RDK, BMG, PWT, WLR, PWJ, PKL, KBM). Blok Rekap dilewati agar tidak ganda dan omset tiap depo tetap aman.';
         }
+        if ($hasBankBook) {
+            $info[] = 'Buku Bank MJP ('.$bankMeta['active_sheets'].' rekening aktif) digunakan untuk saldo akhir Bank Rp '.number_format($bankMeta['ending_bank_total'], 0, ',', '.').', aktivitas bunga/pajak/owner HO, serta mutasi pelunasan hutang/pajak/MJS di Neraca.';
+        }
+        if ($hasKasKecil) {
+            $info[] = 'Kas Kecil Depo memperbarui saldo akhir kas kecil sebesar Rp '.number_format($kasKecilClosing, 0, ',', '.').' tanpa mendobelkan biaya operasional yang sudah ada di Biaya MJP.';
+        }
 
-        $warnings = $costWarnings;
         if ($hasExtractFiles && ! $hasCostFiles) {
             $warnings[] = 'Data Extract / UID Extract hanya berisi Omset (Pendapatan Usaha). HPP/Pembelian (5000-001) dan Biaya Operasional (6000-...) belum tersedia pada file ini.';
         } elseif ($hasExtractFiles && $hasCostFiles) {
-            $warnings[] = 'HPP/Pembelian (5000-001) belum tersedia pada gabungan Data Extract & Laporan Biaya.';
-        } elseif ($hasCostFiles) {
+            $warnings[] = 'HPP/Pembelian (5000-001) & Persediaan Akhir Unilever belum tersedia (menunggu Closing DO Pembelian/Stok di Accurate).';
+        } elseif ($hasCostFiles && ! $hasBankBook) {
             $warnings[] = 'File yang diunggah hanya berisi Biaya Operasional per depo (tanpa mengubah atau menghapus Omset UID Extract MJP yang sudah tersimpan).';
         }
 
@@ -1076,7 +1224,9 @@ class TempImportService
         array &$periodsFound,
         array &$filesSummary
     ): array {
-        $spreadsheet = IOFactory::load($path);
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        $spreadsheet = $reader->load($path);
         $totalAmount = 0.0;
         $skippedByPeriod = [];
 
@@ -1234,7 +1384,7 @@ class TempImportService
      */
     protected function resolveFmcgCostEntityCode(string $upperText): ?string
     {
-        if (str_contains($upperText, 'PEMALANG') || str_contains($upperText, 'PML')) {
+        if (str_contains($upperText, 'PEMALANG') || str_contains($upperText, 'PML') || $upperText === 'PMG' || preg_match('/\bPMG\b/', $upperText)) {
             return (str_contains($upperText, 'MT') && ! str_contains($upperText, 'GT')) ? 'PML_MT' : 'PML_GT';
         }
         if (str_contains($upperText, 'RANDUDONGKAL') || str_contains($upperText, 'RDK')) {
@@ -1325,6 +1475,654 @@ class TempImportService
         }
 
         return ['6000-99-001', 'Biaya Operasional Lain Unilever (Sementara)'];
+    }
+
+    /**
+     * Cek cepat apakah file XLSX adalah Kas Kecil depo Unilever (memiliki kolom SALDO di baris 1..4).
+     */
+    protected function looksLikeFmcgKasKecilFile(string $path): bool
+    {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        $ss = $reader->load($path);
+        $ws = $ss->getSheet(0);
+        for ($r = 1; $r <= 5; $r++) {
+            for ($c = 1; $c <= 10; $c++) {
+                $val = strtoupper(trim((string) $ws->getCell([$c, $r])->getValue()));
+                if ($val === 'SALDO' || $val === 'SALDO KAS') {
+                    $ss->disconnectWorksheets();
+                    unset($ss);
+
+                    return true;
+                }
+            }
+        }
+        $ss->disconnectWorksheets();
+        unset($ss);
+
+        return false;
+    }
+
+    /**
+     * Cek cepat apakah file XLSX adalah Buku Bank MJP (memiliki Beg Balance & Categories di baris 4..7).
+     */
+    protected function looksLikeFmcgBankBookFile(string $path): bool
+    {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        $ss = $reader->load($path);
+        foreach ($ss->getWorksheetIterator() as $ws) {
+            $title = strtolower(trim($ws->getTitle()));
+            if (in_array($title, ['jurnal hint', 'source data', 'rekap', 'summary'], true)) {
+                continue;
+            }
+            for ($r = 1; $r <= 7; $r++) {
+                $rowVals = [];
+                for ($c = 1; $c <= 9; $c++) {
+                    $rowVals[] = strtoupper(trim((string) $ws->getCell([$c, $r])->getValue()));
+                }
+                $joined = implode('|', $rowVals);
+                if (str_contains($joined, 'CATEGORIES') && (str_contains($joined, 'DR.') || str_contains($joined, 'DEPO'))) {
+                    $ss->disconnectWorksheets();
+                    unset($ss);
+
+                    return true;
+                }
+            }
+
+            break;
+        }
+        $ss->disconnectWorksheets();
+        unset($ss);
+
+        return false;
+    }
+
+    /**
+     * Parsing workbook rincian biaya COA bulanan per depo (BIAYA MJP JAN-NOV ...xlsx).
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, bool>  $periodsFound
+     * @param  array<int, string>  $filesSummary
+     * @return array{parsed: bool, warning: ?string}
+     */
+    protected function parseFmcgBiayaDetailWorkbook(
+        string $path,
+        string $name,
+        string $targetPeriod,
+        bool $filterTargetPeriod,
+        array &$aggregated,
+        array &$periodsFound,
+        array &$filesSummary,
+        float &$depreciationTotal
+    ): array {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        $spreadsheet = $reader->load($path);
+        $totalAmount = 0.0;
+        $sheetCount = 0;
+        $deposFound = [];
+        $matchedPeriod = null;
+
+        foreach ($spreadsheet->getAllSheets() as $ws) {
+            $entityCode = $this->resolveFmcgCostEntityCode(strtoupper(trim($ws->getTitle())));
+            if ($entityCode === null) {
+                continue;
+            }
+
+            $rows = $ws->toArray(null, true, false, false);
+            if (count($rows) < 2) {
+                continue;
+            }
+
+            $headerRow = $rows[0] ?? [];
+            $selectedCol = null;
+            $selectedPeriod = null;
+            $availablePeriodCols = [];
+
+            foreach ($headerRow as $colIdx => $cellVal) {
+                if ($colIdx < 1 || $cellVal === null || $cellVal === '') {
+                    continue;
+                }
+                $dt = $this->parseFlexibleDate($cellVal);
+                if ($dt !== null) {
+                    $colPeriod = $dt->format('Y-m-01');
+                    $availablePeriodCols[$colPeriod] = (int) $colIdx;
+                    if ($colPeriod === $targetPeriod) {
+                        $selectedCol = (int) $colIdx;
+                        $selectedPeriod = $colPeriod;
+                    }
+                }
+            }
+
+            if ($selectedCol === null && ! $filterTargetPeriod && ! empty($availablePeriodCols)) {
+                ksort($availablePeriodCols);
+                $selectedPeriod = (string) array_key_last($availablePeriodCols);
+                $selectedCol = $availablePeriodCols[$selectedPeriod];
+            }
+
+            if ($selectedCol === null || $selectedPeriod === null) {
+                continue;
+            }
+
+            $sheetCount++;
+            $deposFound[$entityCode] = true;
+            $matchedPeriod ??= $selectedPeriod;
+            $periodsFound[$selectedPeriod] = true;
+
+            foreach ($rows as $rowIdx => $row) {
+                if ($rowIdx < 1) {
+                    continue;
+                }
+                $desc = trim((string) ($row[0] ?? ''));
+                if ($desc === '') {
+                    continue;
+                }
+                $lowerDesc = strtolower($desc);
+                if ($lowerDesc === 'description' || str_starts_with($lowerDesc, 'total') || str_starts_with($lowerDesc, 'grand total') || str_starts_with($lowerDesc, 'sub total')) {
+                    continue;
+                }
+
+                $amount = round($this->cleanNumeric($row[$selectedCol] ?? 0), 2);
+                if (abs($amount) < 0.01) {
+                    continue;
+                }
+
+                [$coaCode, $coaName] = $this->resolveFmcgDetailCostCoaAccount($desc);
+                $this->addAggregated(
+                    $aggregated,
+                    'fmcg',
+                    $entityCode,
+                    $selectedPeriod,
+                    'pnl',
+                    'opex',
+                    $coaCode,
+                    $coaName,
+                    $amount,
+                    "Biaya MJP COA ({$ws->getTitle()}): {$name}"
+                );
+                $totalAmount += $amount;
+
+                if (str_starts_with($coaCode, '6000-04-')) {
+                    $depreciationTotal += $amount;
+                }
+            }
+        }
+
+        $spreadsheet->disconnectWorksheets();
+        unset($spreadsheet);
+
+        if ($sheetCount === 0) {
+            return [
+                'parsed' => false,
+                'warning' => "Kolom bulan '{$targetPeriod}' atau sheet depo pada {$name} tidak ditemukan.",
+            ];
+        }
+
+        $depoList = implode(', ', array_keys($deposFound));
+        $filesSummary[] = "{$name} [Biaya MJP COA — {$depoList}]: Total OPEX + Depresiasi Rp ".number_format($totalAmount, 0, ',', '.').'.';
+
+        return ['parsed' => true, 'warning' => null];
+    }
+
+    /**
+     * Pemetaan deskripsi baris pada BIAYA MJP JAN-NOV ke kode dan nama akun COA Global FA.
+     *
+     * @return array{0: string, 1: string}
+     */
+    protected function resolveFmcgDetailCostCoaAccount(string $description): array
+    {
+        static $map = [
+            'biaya gaji & tunjangan tetap' => ['6000-01-001', 'Biaya gaji & tunjangan tetap'],
+            'biaya thr' => ['6000-01-002', 'Biaya THR'],
+            'biaya tali asih' => ['6000-01-003', 'Biaya tali asih'],
+            'biaya bpjs ditanggun perusahaan' => ['6000-01-004', 'Biaya BPJS ditanggun perusahaan'],
+            'biaya bpjs ditanggung perusahaan' => ['6000-01-004', 'Biaya BPJS ditanggun perusahaan'],
+            'biaya tunjangan kehadiran dan ttt lainnya' => ['6000-01-005', 'Biaya tunjangan kehadiran dan ttt lainnya'],
+            'biaya komisi' => ['6000-01-006', 'Biaya Komisi'],
+            'biaya bahan bakar armada' => ['6000-02-002', 'Biaya bahan bakar armada'],
+            'biaya bahan bakar sales & staff operasional' => ['6000-02-003', 'Biaya bahan bakar sales & staff operasional'],
+            'biaya parkir & tol' => ['6000-02-004', 'Biaya parkir & tol'],
+            'biaya sewa mobil' => ['6000-02-005', 'Biaya sewa mobil'],
+            'biaya sewa motor sales' => ['6000-02-006', 'Biaya sewa motor sales'],
+            'biaya bongkar' => ['6000-02-007', 'Biaya bongkar'],
+            'biaya entertain' => ['6000-02-008', 'Biaya entertain'],
+            'biaya perawatan armada' => ['6000-02-009', 'Biaya perawatan armada'],
+            'biaya kepengurusan administrasi kendaraan' => ['6000-02-010', 'Biaya kepengurusan administrasi kendaraan'],
+            'biaya perawatan peralatan kantor dan mesin' => ['6000-02-011', 'Biaya perawatan peralatan kantor dan mesin'],
+            'biaya perjalanan dinas' => ['6000-02-012', 'Biaya perjalanan dinas'],
+            'biaya seragam' => ['6000-02-013', 'Biaya seragam'],
+            'biaya um, lembur' => ['6000-02-014', 'Biaya UM, lembur'],
+            'biaya sewa gudang dan kantor' => ['6000-02-015', 'Biaya sewa gudang dan kantor'],
+            'biaya sewa kos' => ['6000-02-016', 'Biaya sewa kos'],
+            'biaya administrasi bank' => ['6000-02-017', 'Biaya administrasi bank'],
+            'biaya air dan listrik' => ['6000-02-018', 'Biaya air dan listrik'],
+            'biaya asuransi' => ['6000-02-019', 'Biaya asuransi'],
+            'biaya audit' => ['6000-02-020', 'Biaya audit'],
+            'biaya jasa profesional' => ['6000-02-021', 'Biaya jasa profesional'],
+            'biaya keamanan' => ['6000-02-022', 'Biaya keamanan'],
+            'biaya kurir dan jasa pengiriman lokal' => ['6000-02-023', 'Biaya kurir dan jasa pengiriman lokal'],
+            'biaya lisensi' => ['6000-02-024', 'Biaya lisensi'],
+            'biaya mobilisasi dan demobilisasi' => ['6000-02-025', 'Biaya mobilisasi dan demobilisasi'],
+            'biaya pajak' => ['6000-02-026', 'Biaya pajak'],
+            'biaya perlengkapan dan alat tulis' => ['6000-02-027', 'Biaya perlengkapan dan alat tulis'],
+            'biaya promosi' => ['6000-02-028', 'Biaya promosi'],
+            'biaya server principal' => ['6000-02-029', 'Biaya server principal'],
+            'biaya sumbangan' => ['6000-02-030', 'Biaya sumbangan'],
+            'biaya telepon, data seluler & internet' => ['6000-02-031', 'Biaya telepon, data seluler & internet'],
+            'biaya keperluan dapur dan rumah tangga' => ['6000-02-032', 'Biaya keperluan dapur dan rumah tangga'],
+            'biaya adjustment persediaan (audit)' => ['6000-02-033', 'Biaya adjustment persediaan (Audit)'],
+            'biaya lain-lain' => ['6000-02-034', 'Biaya Lain-Lain'],
+            'biaya klaim' => ['6000-02-035', 'Biaya Klaim'],
+            'biaya perlengkapan gudang' => ['6000-02-036', 'Biaya perlengkapan gudang'],
+            'biaya depresiasi kendaraan oprasional' => ['6000-04-001', 'Biaya depresiasi Kendaraan oprasional'],
+            'biaya depresiasi kendaraan operasional' => ['6000-04-001', 'Biaya depresiasi Kendaraan oprasional'],
+            'biaya depresiasi komputer dan aksesorisnya' => ['6000-04-002', 'Biaya depresiasi Komputer dan aksesorisnya'],
+            'biaya depresiasi peralatan kantor lainnya' => ['6000-04-003', 'Biaya depresiasi Peralatan kantor lainnya'],
+            'biaya depresiasi perawatan dan pendirian bangunan' => ['6000-04-004', 'Biaya depresiasi Perawatan dan pendirian bangunan'],
+            'biaya depresiasi perawatan, perbaikan, dan izin kendaraan' => ['6000-04-005', 'Biaya depresiasi Perawatan, perbaikan, dan izin kendaraan'],
+            'biaya depresiasi hendheld' => ['6000-04-006', 'Biaya depresiasi Hendheld'],
+            'biaya depresiasi handheld' => ['6000-04-006', 'Biaya depresiasi Hendheld'],
+            'biaya depresiasi peralatan gudang' => ['6000-04-007', 'Biaya depresiasi Peralatan gudang'],
+            'biaya depresiasi gedung' => ['6000-04-008', 'Biaya depresiasi Gedung'],
+        ];
+
+        $norm = strtolower(trim(preg_replace('/\s+/', ' ', $description) ?? $description));
+        if (isset($map[$norm])) {
+            return $map[$norm];
+        }
+
+        return ['6000-02-034', trim($description)];
+    }
+
+    /**
+     * Parsing Buku Bank MJP (multi-rekening: BCA118, Mandiri, BRI, Permata, dll.) untuk saldo akhir Bank, aktivitas HO, & mutasi Neraca.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, bool>  $periodsFound
+     * @param  array<int, string>  $filesSummary
+     * @param  array<string, mixed>  $bankMeta
+     */
+    protected function parseFmcgBankBookWorkbook(
+        string $path,
+        string $name,
+        string $targetPeriod,
+        array &$aggregated,
+        array &$periodsFound,
+        array &$filesSummary,
+        array &$bankMeta
+    ): void {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        $spreadsheet = $reader->load($path);
+
+        $hoBankInterestIncome = 0.0;
+        $hoOtherBankIncome = 0.0;
+        $hoBankTaxExpense = 0.0;
+        $hoOwnerInterestExpense = 0.0;
+        $hoProfFeeExpense = 0.0;
+        $hoTaxPenaltyExpense = 0.0;
+        $hoAdmFeeExpense = 0.0;
+        $hoVehicleAdminExpense = 0.0;
+        $txCount = 0;
+
+        foreach ($spreadsheet->getWorksheetIterator() as $ws) {
+            $title = trim($ws->getTitle());
+            if (in_array(strtolower($title), ['jurnal hint', 'source data', 'rekap', 'summary'], true)) {
+                continue;
+            }
+
+            $rows = $ws->toArray(null, false, false, false);
+            $headerIdx = null;
+            $d1Col = 1;
+            $d2Col = 2;
+            $drCol = 3;
+            $crCol = 4;
+            $balCol = 5;
+            $catCol = 6;
+            $depoCol = 7;
+
+            foreach ($rows as $ri => $row) {
+                if ($ri > 10) {
+                    break;
+                }
+                $upperCols = array_map(fn ($v): string => strtoupper(trim((string) $v)), $row);
+                $joined = implode('|', $upperCols);
+                if (str_contains($joined, 'CATEGORIES') && (str_contains($joined, 'DR.') || str_contains($joined, 'DR'))) {
+                    $headerIdx = $ri;
+                    foreach ($upperCols as $ci => $colLabel) {
+                        if ($colLabel === 'DESC. 1' || $colLabel === 'DESC 1') {
+                            $d1Col = $ci;
+                        } elseif ($colLabel === 'DESC. 2' || $colLabel === 'DESC 2') {
+                            $d2Col = $ci;
+                        } elseif ($colLabel === 'DR.' || $colLabel === 'DR') {
+                            $drCol = $ci;
+                        } elseif ($colLabel === 'CR.' || $colLabel === 'CR') {
+                            $crCol = $ci;
+                        } elseif ($colLabel === 'BALANCE') {
+                            $balCol = $ci;
+                        } elseif ($colLabel === 'CATEGORIES') {
+                            $catCol = $ci;
+                        } elseif ($colLabel === 'DEPO') {
+                            $depoCol = $ci;
+                        }
+                    }
+
+                    break;
+                }
+            }
+
+            if ($headerIdx === null) {
+                continue;
+            }
+
+            $begRowIdx = $headerIdx + 1;
+            $begBal = $this->cleanNumeric($rows[$begRowIdx][$balCol] ?? 0);
+            $runningBal = $begBal;
+            $bankMeta['active_sheets']++;
+            $bankMeta['beginning_bank_total'] += $begBal;
+            $periodsFound[$targetPeriod] = true;
+
+            $rowTotal = count($rows);
+            for ($ri = $begRowIdx + 1; $ri < $rowTotal; $ri++) {
+                $row = $rows[$ri];
+                $dr = $this->cleanNumeric($row[$drCol] ?? 0);
+                $cr = $this->cleanNumeric($row[$crCol] ?? 0);
+                if (abs($dr) < 0.01 && abs($cr) < 0.01) {
+                    continue;
+                }
+
+                $runningBal += ($dr - $cr);
+                $txCount++;
+
+                $cat = strtolower(trim((string) ($row[$catCol] ?? '')));
+                $d1 = strtolower(trim((string) ($row[$d1Col] ?? '')));
+                $d2 = strtolower(trim((string) ($row[$d2Col] ?? '')));
+                $depo = strtoupper(trim((string) ($row[$depoCol] ?? '')));
+                $outflow = $cr - $dr;
+
+                if ($cat === 'sales cash book') {
+                    $bankMeta['sales_cash_book'] += ($dr - $cr);
+
+                    continue;
+                }
+
+                if ($cat === 'cash in transit') {
+                    continue;
+                }
+
+                if ($cat === 'bank activities') {
+                    if ($dr > 0.0) {
+                        if (str_contains($d1, 'bunga')) {
+                            $hoBankInterestIncome += $dr;
+                        } else {
+                            $hoOtherBankIncome += $dr;
+                        }
+                    }
+                    if ($cr > 0.0) {
+                        $hoBankTaxExpense += $cr;
+                    }
+
+                    continue;
+                }
+
+                if ($cat === 'other') {
+                    if (str_contains($d2, 'piutang klaim')) {
+                        $bankMeta['piutang_klaim_received'] += ($dr - $cr);
+                    } elseif (str_contains($d2, 'cicilan mobil mjs')) {
+                        $bankMeta['cicilan_mjs_net'] += $outflow;
+                    }
+
+                    continue;
+                }
+
+                // Ops Cost & uncategorized Bank Book items
+                if (str_contains($d2, 'hutang dagang uli')) {
+                    $bankMeta['ap_uli_paid'] += $outflow;
+                } elseif (str_contains($d2, 'pajak mjp')) {
+                    if (str_contains($d1, 'stp')) {
+                        $hoTaxPenaltyExpense += $outflow;
+                    } elseif (str_contains($d1, 'pph 25') || str_contains($d1, 'pph25')) {
+                        $bankMeta['prepaid_tax_pph25'] += $outflow;
+                    } else {
+                        $bankMeta['tax_liability_paid'] += $outflow;
+                    }
+                } elseif (str_contains($d2, 'hutang biaya')) {
+                    $bankMeta['accrued_expense_paid'] += $outflow;
+                } elseif (str_contains($d2, 'hutang kpd mjs') || str_contains($d2, 'hutang lancar lainnya kepada mjs')) {
+                    $bankMeta['mjs_debt_paid'] += $outflow;
+                } elseif (str_contains($d2, 'cicilan mobil mjs')) {
+                    $bankMeta['cicilan_mjs_net'] += $outflow;
+                } elseif (str_contains($d2, 'danamon flexi') || str_contains($d2, 'danamon tabungan')) {
+                    $bankMeta['owner_loan_delta'] += ($dr - $cr);
+                } elseif (str_contains($d2, 'prive')) {
+                    $bankMeta['prive_paid'] += $outflow;
+                } elseif (str_contains($d2, 'advance fixed asset')) {
+                    $bankMeta['advance_fa_paid'] += $outflow;
+                } elseif (str_contains($d2, 'biaya bunga kepada owner')) {
+                    $hoOwnerInterestExpense += $outflow;
+                } elseif (str_contains($d2, 'jasa biaya profesional')) {
+                    $hoProfFeeExpense += $outflow;
+                } elseif (str_contains($d2, 'adm bank')) {
+                    if (str_contains($d1, 'bg') || str_contains($d1, 'bank garansi') || str_contains($d1, 'appraisal')) {
+                        $bankMeta['bg_prepaid_paid'] += $outflow;
+                    } elseif ($depo === 'HO' || $depo === '') {
+                        $hoAdmFeeExpense += $outflow;
+                    }
+                } elseif (str_contains($d2, 'biaya administrasi kendaraan') && ($depo === 'HO' || $depo === '')) {
+                    $hoVehicleAdminExpense += $outflow;
+                }
+            }
+
+            $bankMeta['ending_bank_total'] += $runningBal;
+        }
+
+        $spreadsheet->disconnectWorksheets();
+        unset($spreadsheet);
+
+        if (abs($hoBankInterestIncome) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'other_income', '9000-001', 'Pendapatan atas bunga bank', $hoBankInterestIncome, "Bank Book: {$name}");
+        }
+        if (abs($hoOtherBankIncome) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'other_income', '9000-002', 'Pendapatan lain-lain diluar perusahaan', $hoOtherBankIncome, "Bank Book: {$name}");
+        }
+        if (abs($hoBankTaxExpense) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'other_expense', '8000-002', 'Biaya pajak final atas pendaptan bunga bank', $hoBankTaxExpense, "Bank Book: {$name}");
+        }
+        if (abs($hoOwnerInterestExpense) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'other_expense', '8000-004', 'Biaya Bunga Kpd Owner', $hoOwnerInterestExpense, "Bank Book: {$name}");
+        }
+        if (abs($hoProfFeeExpense) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'opex', '6000-02-021', 'Biaya jasa profesional', $hoProfFeeExpense, "Bank Book HO: {$name}");
+        }
+        if (abs($hoTaxPenaltyExpense) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'opex', '6000-02-026', 'Biaya pajak', $hoTaxPenaltyExpense, "Bank Book HO (STP): {$name}");
+        }
+        if (abs($hoAdmFeeExpense) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'opex', '6000-02-017', 'Biaya administrasi bank', $hoAdmFeeExpense, "Bank Book HO: {$name}");
+        }
+        if (abs($hoVehicleAdminExpense) >= 0.01) {
+            $this->addAggregated($aggregated, 'fmcg', 'MJP_HO', $targetPeriod, 'pnl', 'opex', '6000-02-010', 'Biaya kepengurusan administrasi kendaraan', $hoVehicleAdminExpense, "Bank Book HO: {$name}");
+        }
+
+        $filesSummary[] = "{$name} [Bank Book — {$bankMeta['active_sheets']} rekening, {$txCount} transaksi]: Saldo Akhir Rp ".number_format($bankMeta['ending_bank_total'], 0, ',', '.').'.';
+    }
+
+    /**
+     * Parsing Kas Kecil Depo Unilever hanya untuk mengambil Saldo Akhir Kas Kecil (A.1) tanpa mendobelkan biaya P&L.
+     *
+     * @param  array<int, string>  $filesSummary
+     */
+    protected function parseFmcgKasKecilWorkbook(string $path, string $name, array &$filesSummary): float
+    {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        $spreadsheet = $reader->load($path);
+        $ws = $spreadsheet->getSheet(0);
+        $maxRow = $ws->getHighestRow();
+
+        $headerRow = null;
+        $saldoCol = null;
+        for ($r = 1; $r <= min(6, $maxRow); $r++) {
+            for ($c = 1; $c <= 12; $c++) {
+                $val = strtoupper(trim((string) $ws->getCell([$c, $r])->getValue()));
+                if ($val === 'SALDO' || $val === 'SALDO KAS') {
+                    $headerRow = $r;
+                    $saldoCol = $c;
+
+                    break 2;
+                }
+            }
+        }
+
+        if ($headerRow === null || $saldoCol === null) {
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+
+            return 0.0;
+        }
+
+        $closingBalance = 0.0;
+        for ($r = $maxRow; $r > $headerRow; $r--) {
+            $cell = $ws->getCell([$saldoCol, $r]);
+            $raw = $cell->getValue();
+            if ($raw === null || $raw === '') {
+                continue;
+            }
+            if (is_numeric($raw)) {
+                $closingBalance = (float) $raw;
+
+                break;
+            }
+            $old = $cell->getOldCalculatedValue();
+            if ($old !== null && $old !== '' && is_numeric($old)) {
+                $closingBalance = (float) $old;
+
+                break;
+            }
+            $calc = $cell->getCalculatedValue();
+            if ($calc !== null && $calc !== '' && is_numeric($calc)) {
+                $closingBalance = (float) $calc;
+
+                break;
+            }
+        }
+
+        $spreadsheet->disconnectWorksheets();
+        unset($spreadsheet);
+
+        $filesSummary[] = "{$name} [Kas Kecil Depo]: Saldo Akhir Rp ".number_format($closingBalance, 0, ',', '.').'.';
+
+        return round($closingBalance, 2);
+    }
+
+    /**
+     * Susun Neraca Sementara Unilever (MJP) berbasis carry-forward + Kas Kecil + Bank Book + Mutasi Hutang/Pajak/Aset & Laba Berjalan.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array{
+     *   has_extract: bool,
+     *   has_bank_book: bool,
+     *   has_kas_kecil: bool,
+     *   has_biaya_detail: bool,
+     *   depreciation_total: float,
+     *   kas_kecil_closing: float,
+     *   extract_bruto: array{net_sales: float, tax: float},
+     *   bank: array<string, float|int>
+     * }  $meta
+     * @param  array<int, string>  $warnings
+     */
+    protected function appendFmcgTempBalanceSheet(array &$aggregated, string $targetPeriod, array $meta, array &$warnings): void
+    {
+        $cf = $this->loadCarryForwardBalanceSheetRows('fmcg', $targetPeriod, 'Neraca Sementara Unilever (carry-forward + Kas Kecil, Bank Book, & Biaya MJP)');
+        if (! $cf['used_carry_forward']) {
+            return;
+        }
+
+        $bsRows = $cf['rows'];
+        $pnlSummary = $this->calculateSummary(array_values(array_filter(
+            $aggregated,
+            fn (array $r): bool => $r['period'] === $targetPeriod && ($r['report_type'] ?? 'pnl') === 'pnl'
+        )));
+        $netProfit = (float) ($pnlSummary['net_profit'] ?? 0.0);
+        $bank = $meta['bank'];
+
+        if ($meta['has_kas_kecil']) {
+            $this->mutateTempBsRow($bsRows, 'asset', 'A.1', 'Kas Kecil di Depo', (float) $meta['kas_kecil_closing'], false, 'Saldo akhir Kas Kecil 7 depo');
+        }
+
+        if ($meta['has_bank_book']) {
+            $this->mutateTempBsRow($bsRows, 'asset', 'A.3', 'Kas Di Bank', (float) ($bank['ending_bank_total'] ?? 0.0), false, 'Saldo akhir 10 rekening Bank Book MJP');
+
+            if ($meta['has_extract']) {
+                $extractNetSales = (float) ($meta['extract_bruto']['net_sales'] ?? 0.0);
+                $extractTax = (float) ($meta['extract_bruto']['tax'] ?? 0.0);
+                $salesCashBook = (float) ($bank['sales_cash_book'] ?? 0.0);
+                $arDelta = round(($extractNetSales + $extractTax) - $salesCashBook, 2);
+                $this->mutateTempBsRow($bsRows, 'asset', 'B.1', 'Piutang Dagang Outlet', $arDelta, true, 'Penjualan bruto Extract dikurangi setoran Sales Cash Book');
+            }
+
+            if (abs((float) ($bank['piutang_klaim_received'] ?? 0.0)) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'asset', 'B.4', 'Piutang Klaim', -(float) $bank['piutang_klaim_received'], true, 'Penerimaan klaim pada Bank Book');
+            }
+
+            $prepaidDelta = (float) ($bank['prepaid_tax_pph25'] ?? 0.0) + (float) ($bank['bg_prepaid_paid'] ?? 0.0);
+            if (abs($prepaidDelta) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'asset', 'D', 'Harta Lancar Lainnya', $prepaidDelta, true, 'PPh 25 dibayar dimuka & biaya/provisi Bank Garansi (Bank Book)', true);
+            }
+
+            if (abs((float) ($bank['ap_uli_paid'] ?? 0.0)) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'liability', 'E', 'Hutang Dagang', -(float) $bank['ap_uli_paid'], true, 'Pembayaran hutang dagang Unilever (Bank Book)');
+            }
+
+            $taxLiabilityDelta = ($meta['has_extract'] ? (float) ($meta['extract_bruto']['tax'] ?? 0.0) : 0.0) - (float) ($bank['tax_liability_paid'] ?? 0.0);
+            if (abs($taxLiabilityDelta) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'liability', 'F', 'Hutang Pajak', $taxLiabilityDelta, true, 'PPN Keluaran Extract dikurangi pembayaran pajak MJP (Bank Book)');
+            }
+
+            $gLiabilityDelta = (float) ($bank['owner_loan_delta'] ?? 0.0)
+                - (float) ($bank['accrued_expense_paid'] ?? 0.0)
+                - (float) ($bank['mjs_debt_paid'] ?? 0.0)
+                - (float) ($bank['cicilan_mjs_net'] ?? 0.0);
+            if (abs($gLiabilityDelta) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'liability', 'G', 'Hutang Lanccar Lainnya', $gLiabilityDelta, true, 'Mutasi pinjaman owner/Danamon, gaji Okt, & hutang MJS (Bank Book)');
+            }
+
+            if (abs((float) ($bank['prive_paid'] ?? 0.0)) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'equity', '', 'Less: Prive', -(float) $bank['prive_paid'], true, 'Pengambilan Prive pada Bank Book');
+            }
+        } elseif ($meta['has_extract']) {
+            $extractTax = (float) ($meta['extract_bruto']['tax'] ?? 0.0);
+            if (abs($extractTax) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'liability', 'F', 'Hutang Pajak', $extractTax, true, 'PPN Keluaran UID/Data Extract');
+            }
+        }
+
+        $fixedAssetDelta = (float) ($bank['advance_fa_paid'] ?? 0.0) - (float) ($meta['depreciation_total'] ?? 0.0);
+        if (abs($fixedAssetDelta) >= 0.01) {
+            $this->mutateTempBsRow($bsRows, 'asset', 'D', 'Harta Tetap & Penyusutannya', $fixedAssetDelta, true, 'Advance aset tetap (Bank Book) dikurangi penyusutan bulanan Biaya MJP', true);
+        }
+
+        if (abs($netProfit) >= 0.01) {
+            $this->mutateTempBsRow($bsRows, 'equity', '', 'Current year income (nett)', $netProfit, true, 'Tambahan Laba (Rugi) Sementara P&L Unilever');
+        }
+
+        foreach ($bsRows as $bsRow) {
+            $this->addAggregated(
+                $aggregated,
+                'fmcg',
+                'MJP',
+                $targetPeriod,
+                'balance_sheet',
+                $bsRow['category'],
+                $bsRow['account_code'],
+                $bsRow['account_name'],
+                (float) $bsRow['amount'],
+                $bsRow['notes']
+            );
+        }
+
+        $warnings[] = 'Neraca Sementara Unilever (MJP) disusun dari saldo akhir bulan lalu + Kas Kecil Depo (A.1), Bank Book (A.3), Pelunasan ULI/Pajak/MJS/Danamon, Depresiasi & Laba Berjalan. Karena Pembelian DO, Stock Opname (Persediaan C.1), & HPP (COGS) belum masuk sebelum Closing Accurate, posisi Aktiva vs Pasiva masih menunjukkan selisih sementara.';
     }
 
     /**
@@ -1867,8 +2665,13 @@ class TempImportService
         $hasRincianDaily = false;
         $hasBankFile = false;
         $auditClosingStock = null;
+        $auditStockByCode = [];
         $auditCashTotal = null;
+        $auditCashByCode = [];
         $auditFileName = null;
+        $bankClosingByCode = [];
+        $priorGajiPaid = 0.0;
+        $priorGudangPaid = 0.0;
         $channelTotals = ['edc' => 0.0, 'link' => 0.0, 'gopay' => 0.0, 'shoppefood' => 0.0, 'setor' => 0.0];
 
         $fileMeta = [];
@@ -2032,12 +2835,17 @@ class TempImportService
             } elseif ($this->isDkkAuditSheets($upperSheets)) {
                 $auditRes = $this->parseDkkAuditStockSheet($path, $sheetNames, $upperSheets);
                 $auditClosingStock = $auditRes['stock_total'];
+                $auditStockByCode = $auditRes['stock_by_code'];
                 $auditCashTotal = $auditRes['cash_total'];
+                $auditCashByCode = $auditRes['cash_by_code'];
                 $auditFileName = $name;
                 $filesSummary[] = "{$name}: Stok akhir teraudit Rp ".number_format($auditClosingStock, 0, ',', '.').', Kas teraudit Rp '.number_format($auditCashTotal, 0, ',', '.');
             } elseif ($this->isDkkBankSheets($upperSheets)) {
                 $bankRes = $this->parseDkkBankMutationFile($path, $name, $sheetNames, $targetPeriod, $dateFrom, $dateTo, $aggregated);
                 $filesSummary[] = $bankRes['summary'];
+                $bankClosingByCode = array_replace($bankClosingByCode, $bankRes['bank_closing_by_code']);
+                $priorGajiPaid += $bankRes['prior_gaji_paid'];
+                $priorGudangPaid += $bankRes['prior_gudang_paid'];
                 if ($bankRes['prior_debt_skipped'] > 0) {
                     $info[] = "{$name}: Pelunasan hutang bulan sebelumnya (Gaji/Gudang Besar) sebesar Rp ".number_format($bankRes['prior_debt_skipped'], 0, ',', '.').' otomatis dikecualikan agar tidak dobel.';
                 }
@@ -2080,6 +2888,16 @@ class TempImportService
             $warnings[] = 'Hutang Gaji Staf & Hutang Tagihan Gudang Besar akrual akhir bulan (jika belum dibayar pada bulan berjalan) tetap menunggu closing final di PNL 2026.xlsx.';
         } else {
             $warnings[] = 'Mutasi Bank DKK.xlsx tidak diunggah — biaya listrik/gaji transfer bank belum termasuk.';
+        }
+
+        if (! empty($aggregated)) {
+            $this->appendDkkTempBalanceSheet($aggregated, $targetPeriod, [
+                'audit_stock_by_code' => $auditStockByCode,
+                'audit_cash_by_code' => $auditCashByCode,
+                'bank_closing_by_code' => $bankClosingByCode,
+                'prior_gaji_paid' => $priorGajiPaid,
+                'prior_gudang_paid' => $priorGudangPaid,
+            ], $warnings);
         }
 
         return [
@@ -2372,6 +3190,7 @@ class TempImportService
         }
         $ss = $reader->load($path);
 
+        $stockGudang = 0.0;
         $stockTotal = 0.0;
         if (($idx = array_search('STOK GUDANG DKK', $upperSheets, true)) !== false && ($ws = $ss->getSheetByName($sheetNames[$idx]))) {
             for ($r = 7; $r <= $ws->getHighestDataRow(); $r++) {
@@ -2382,7 +3201,9 @@ class TempImportService
                 $price = $this->readSheetNumeric($ws, 'F'.$r);
                 $qty = $this->readSheetNumeric($ws, 'H'.$r) ?: $this->readSheetNumeric($ws, 'G'.$r);
                 if ($price > 0 && $qty > 0) {
-                    $stockTotal += $price * $qty;
+                    $lineVal = $price * $qty;
+                    $stockGudang += $lineVal;
+                    $stockTotal += $lineVal;
                 }
             }
         }
@@ -2416,12 +3237,22 @@ class TempImportService
         }
 
         $cashTotal = 0.0;
+        $cashByCode = ['1001' => 0.0, '1002' => 0.0, '1003' => 0.0];
+        $hasAuditCash = false;
         foreach (['KAS KASIR', 'KAS DIREKSI', 'KAS BELANJA', 'KAS ROKOK'] as $kUpper) {
             if (($idx = array_search($kUpper, $upperSheets, true)) !== false && ($ws = $ss->getSheetByName($sheetNames[$idx]))) {
                 for ($r = 35; $r <= min(50, $ws->getHighestDataRow()); $r++) {
                     $lbl = strtolower(trim((string) $ws->getCell('D'.$r)->getValue()));
                     if (str_contains($lbl, 'total phisik')) {
-                        $cashTotal += $this->readSheetNumeric($ws, 'K'.$r);
+                        $val = $this->readSheetNumeric($ws, 'K'.$r);
+                        $hasAuditCash = true;
+                        $cashTotal += $val;
+                        $targetCode = match ($kUpper) {
+                            'KAS KASIR' => '1001',
+                            'KAS BELANJA' => '1002',
+                            default => '1003',
+                        };
+                        $cashByCode[$targetCode] += $val;
                         break;
                     }
                 }
@@ -2430,7 +3261,12 @@ class TempImportService
 
         return [
             'stock_total' => round($stockTotal, 2),
+            'stock_by_code' => [
+                '1014' => round($stockGudang, 2),
+                '1015' => round(max(0.0, $stockTotal - $stockGudang), 2),
+            ],
             'cash_total' => round($cashTotal, 2),
+            'cash_by_code' => $hasAuditCash ? array_map(fn (float $v): float => round($v, 2), $cashByCode) : [],
         ];
     }
 
@@ -2439,7 +3275,7 @@ class TempImportService
      *
      * @param  array<int, string>  $sheetNames
      * @param  array<string, array<string, mixed>>  $aggregated
-     * @return array{summary: string, prior_debt_skipped: float}
+     * @return array{summary: string, prior_debt_skipped: float, prior_gaji_paid: float, prior_gudang_paid: float, bank_closing_by_code: array<string, float>}
      */
     protected function parseDkkBankMutationFile(
         string $path,
@@ -2462,7 +3298,23 @@ class TempImportService
         $fromSerial = (float) ExcelDate::PHPToExcel($dateFrom->copy()->startOfDay());
         $toSerial = (float) ExcelDate::PHPToExcel($dateTo->copy()->endOfDay());
         $priorDebtSkipped = 0.0;
+        $priorGajiPaid = 0.0;
+        $priorGudangPaid = 0.0;
+        $bankClosingByCode = [];
         $txCount = 0;
+
+        $resolveDkkBankCode = static function (string $sName): ?string {
+            $u = strtoupper($sName);
+
+            return match (true) {
+                str_contains($u, 'IVAN D. BCA') => '1004',
+                str_contains($u, 'EDC BCA (888)') => '1005',
+                str_contains($u, 'EDC BCA (788)') => '1006',
+                str_contains($u, 'EDC BTN') => '1007',
+                $u === 'BRI' => '1009',
+                default => null,
+            };
+        };
 
         $handleSheetRows = function (string $sName, callable $iterateRows) use (
             $name,
@@ -2472,13 +3324,19 @@ class TempImportService
             $fromSerial,
             $toSerial,
             $prevMonthId,
+            $resolveDkkBankCode,
             &$priorDebtSkipped,
+            &$priorGajiPaid,
+            &$priorGudangPaid,
+            &$bankClosingByCode,
             &$txCount,
             &$aggregated
         ): void {
             $debIdx = 3; // D
             $kreIdx = 4; // E
+            $saldoIdx = 5; // F
             $hasCatCol = true;
+            $targetBankCode = $resolveDkkBankCode($sName);
 
             $iterateRows(function (array $row, int $rn) use (
                 $sName,
@@ -2489,10 +3347,15 @@ class TempImportService
                 $fromSerial,
                 $toSerial,
                 $prevMonthId,
+                $targetBankCode,
                 &$debIdx,
                 &$kreIdx,
+                &$saldoIdx,
                 &$hasCatCol,
                 &$priorDebtSkipped,
+                &$priorGajiPaid,
+                &$priorGudangPaid,
+                &$bankClosingByCode,
                 &$txCount,
                 &$aggregated
             ): void {
@@ -2504,6 +3367,8 @@ class TempImportService
                             $hasCatCol = $debIdx >= 3;
                         } elseif ($label === 'KREDIT') {
                             $kreIdx = (int) $colIdx;
+                        } elseif ($label === 'SALDO') {
+                            $saldoIdx = (int) $colIdx;
                         }
                     }
 
@@ -2533,6 +3398,10 @@ class TempImportService
 
                 $deb = $this->cleanNumeric($row[$debIdx] ?? 0);
                 $kre = $this->cleanNumeric($row[$kreIdx] ?? 0);
+                $rawSaldo = $row[$saldoIdx] ?? null;
+                if ($targetBankCode !== null && $rawSaldo !== null && $rawSaldo !== '' && ($deb > 0 || $kre > 0 || is_numeric($rawSaldo))) {
+                    $bankClosingByCode[$targetBankCode] = round($this->cleanNumeric($rawSaldo), 2);
+                }
 
                 if (in_array($cat, ['SETORAN DARI KAS BESAR', 'PEMINDAHAN', 'KAS', '-/+', 'SHOPEEPAY', 'GRAB', 'GOPAY'], true)
                     || str_contains($ketLow, 'bca finance')
@@ -2543,6 +3412,11 @@ class TempImportService
                 if ($kre > 0 && $prevMonthId !== '' && (str_contains($catLow, $prevMonthId) || str_contains($ketLow, $prevMonthId))
                     && (str_contains($catLow, 'gaji') || str_contains($catLow, 'gudang besar'))) {
                     $priorDebtSkipped += $kre;
+                    if (str_contains($catLow, 'gaji')) {
+                        $priorGajiPaid += $kre;
+                    } else {
+                        $priorGudangPaid += $kre;
+                    }
 
                     return;
                 }
@@ -2616,7 +3490,269 @@ class TempImportService
         return [
             'summary' => "{$name}: {$txCount} transaksi biaya/pendapatan bank terproses",
             'prior_debt_skipped' => $priorDebtSkipped,
+            'prior_gaji_paid' => $priorGajiPaid,
+            'prior_gudang_paid' => $priorGudangPaid,
+            'bank_closing_by_code' => $bankClosingByCode,
         ];
+    }
+
+    /**
+     * Muat saldo carry-forward Neraca periode sebelumnya dan helper pembaru baris Neraca Sementara.
+     *
+     * @return array{
+     *   used_carry_forward: bool,
+     *   rows: array<int, array{category: string, account_code: ?string, account_name: string, amount: float, notes: string}>
+     * }
+     */
+    protected function loadCarryForwardBalanceSheetRows(string $unitCode, string $targetPeriod, string $notes): array
+    {
+        $prevPeriod = GlobalFinancialRecord::query()
+            ->where('business_unit_code', $unitCode)
+            ->where('report_type', 'balance_sheet')
+            ->whereDate('period', '<', $targetPeriod)
+            ->orderByDesc('period')
+            ->value('period');
+
+        if (! $prevPeriod) {
+            return ['used_carry_forward' => false, 'rows' => []];
+        }
+
+        $prevQuery = GlobalFinancialRecord::query()
+            ->where('business_unit_code', $unitCode)
+            ->where('report_type', 'balance_sheet')
+            ->whereDate('period', $prevPeriod)
+            ->orderBy('id');
+
+        $prevRows = (clone $prevQuery)
+            ->where('status', '!=', 'running')
+            ->whereIn('source_type', ['excel_upload', 'database_sync', 'api'])
+            ->get();
+
+        if ($prevRows->isEmpty()) {
+            $prevRows = $prevQuery->get();
+        }
+
+        if ($prevRows->isEmpty()) {
+            return ['used_carry_forward' => false, 'rows' => []];
+        }
+
+        $rows = [];
+        foreach ($prevRows as $row) {
+            $rows[] = [
+                'category' => (string) $row->category,
+                'account_code' => $row->account_code !== null && trim((string) $row->account_code) !== '' ? trim((string) $row->account_code) : null,
+                'account_name' => (string) $row->account_name,
+                'amount' => (float) $row->amount,
+                'notes' => $notes,
+            ];
+        }
+
+        return ['used_carry_forward' => true, 'rows' => $rows];
+    }
+
+    /**
+     * Sesuaikan (delta) atau set nilai akun Neraca berdasarkan kode/nama tanpa membuat akun penyeimbang fiktif.
+     *
+     * @param  array<int, array{category: string, account_code: ?string, account_name: string, amount: float, notes: string}>  $bsRows
+     */
+    protected function mutateTempBsRow(
+        array &$bsRows,
+        string $category,
+        string $accountCode,
+        string $fallbackName,
+        float $value,
+        bool $isDelta,
+        string $notes,
+        bool $disambiguateByName = false
+    ): void {
+        if ($isDelta && abs($value) < 0.001) {
+            return;
+        }
+
+        $targetCat = strtolower($category);
+        $targetCode = strtoupper(trim($accountCode));
+        $targetNameNorm = strtolower(trim($fallbackName));
+        foreach ($bsRows as $idx => $row) {
+            if (strtolower($row['category']) !== $targetCat) {
+                continue;
+            }
+            $rowCode = strtoupper(trim((string) ($row['account_code'] ?? '')));
+            $rowNameNorm = strtolower(trim((string) ($row['account_name'] ?? '')));
+            if ($disambiguateByName) {
+                if (($targetCode === '' || $rowCode === $targetCode) && $rowNameNorm === $targetNameNorm) {
+                    $bsRows[$idx]['amount'] = round($isDelta ? ((float) $row['amount'] + $value) : $value, 2);
+
+                    return;
+                }
+
+                continue;
+            }
+            if ($targetCode !== '' && $rowCode === $targetCode) {
+                $bsRows[$idx]['amount'] = round($isDelta ? ((float) $row['amount'] + $value) : $value, 2);
+
+                return;
+            }
+            if ($targetCode === '' && $rowNameNorm === $targetNameNorm) {
+                $bsRows[$idx]['amount'] = round($isDelta ? ((float) $row['amount'] + $value) : $value, 2);
+
+                return;
+            }
+        }
+
+        $bsRows[] = [
+            'category' => $targetCat,
+            'account_code' => $targetCode !== '' ? $targetCode : null,
+            'account_name' => $fallbackName,
+            'amount' => round($value, 2),
+            'notes' => $notes,
+        ];
+    }
+
+    /**
+     * Susun Neraca Sementara AQUA (MJS) berbasis carry-forward + penjualan bruto DBE + mutasi kas/pajak/piutang BKU.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, array<string, float>>  $aquaBsByPeriod
+     * @param  array<int, string>  $warnings
+     */
+    protected function appendAquaTempBalanceSheet(array &$aggregated, array $aquaBsByPeriod, array &$warnings): void
+    {
+        $activePeriods = array_values(array_unique(array_map(
+            fn (array $r): string => (string) $r['period'],
+            $aggregated
+        )));
+        sort($activePeriods);
+        $anyBuilt = false;
+
+        foreach ($activePeriods as $period) {
+            $cf = $this->loadCarryForwardBalanceSheetRows('aqua', $period, 'Neraca Sementara AQUA (carry-forward + DBE & BKU-BTU)');
+            if (! $cf['used_carry_forward']) {
+                continue;
+            }
+
+            $anyBuilt = true;
+            $bsRows = $cf['rows'];
+            $pnlSummary = $this->calculateSummary(array_values(array_filter(
+                $aggregated,
+                fn (array $r): bool => $r['period'] === $period && ($r['report_type'] ?? 'pnl') === 'pnl'
+            )));
+            $netProfit = (float) ($pnlSummary['net_profit'] ?? 0.0);
+
+            $m = $aquaBsByPeriod[$period] ?? [];
+            $dbeDpp = (float) ($m['dbe_dpp'] ?? 0.0);
+            $dbeTax = (float) ($m['dbe_tax'] ?? 0.0);
+            $arCollected = (float) ($m['bku_ar_collected'] ?? 0.0);
+            $opexOut = (float) ($m['bku_opex_out'] ?? 0.0);
+            $taxPaid = (float) ($m['bku_tax_paid'] ?? 0.0);
+            $assetPaid = (float) ($m['bku_asset_paid'] ?? 0.0);
+
+            $arDelta = round(($dbeDpp + $dbeTax) - $arCollected, 2);
+            $cashDelta = round($arCollected - ($opexOut + $taxPaid + $assetPaid), 2);
+            $taxLiabilityDelta = round($dbeTax - $taxPaid, 2);
+
+            $this->mutateTempBsRow($bsRows, 'asset', 'A.2', 'Kas Di Bank', $cashDelta, true, 'Mutasi bersih BKU-BTU');
+            $this->mutateTempBsRow($bsRows, 'asset', 'B.1', 'Piutang Dagang Outlet', $arDelta, true, 'Omset bruto DBE dikurangi pelunasan piutang 1301xx BKU');
+            if (abs($assetPaid) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'asset', 'G.1', 'Fixed Asset dan Penyusutannya', $assetPaid, true, 'Pembelian inventaris 822006 BKU');
+            }
+            $this->mutateTempBsRow($bsRows, 'liability', 'I', 'Hutang Pajak', $taxLiabilityDelta, true, 'PPN Keluaran DBE dikurangi setoran pajak 3108xx BKU');
+            $this->mutateTempBsRow($bsRows, 'equity', '', 'Current Year income/(losses)', $netProfit, true, 'Laba (Rugi) Sementara P&L AQUA');
+
+            foreach ($bsRows as $bsRow) {
+                $this->addAggregated(
+                    $aggregated,
+                    'aqua',
+                    'MJS',
+                    $period,
+                    'balance_sheet',
+                    $bsRow['category'],
+                    $bsRow['account_code'],
+                    $bsRow['account_name'],
+                    (float) $bsRow['amount'],
+                    $bsRow['notes']
+                );
+            }
+        }
+
+        if ($anyBuilt) {
+            $warnings[] = 'Neraca Sementara AQUA disusun dari saldo bulan lalu + faktur DBE (Piutang & PPN Keluaran) + kas masuk/keluar BKU-BTU (pelunasan piutang 1301xx, pajak 3108xx, inventaris 822006, biaya BKU) + Laba Berjalan. Mutasi pembelian DO/stok akhir ke Pabrik TIV & mutasi transfer kas pusat baru lengkap saat Closing resmi.';
+        }
+    }
+
+    /**
+     * Susun Neraca Sementara Café DKK berbasis carry-forward + Stok/Kas Audit + Saldo Akhir Bank + Pelunasan Hutang.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array{
+     *   audit_stock_by_code: array<string, float>,
+     *   audit_cash_by_code: array<string, float>,
+     *   bank_closing_by_code: array<string, float>,
+     *   prior_gaji_paid: float,
+     *   prior_gudang_paid: float
+     * }  $bsMeta
+     * @param  array<int, string>  $warnings
+     */
+    protected function appendDkkTempBalanceSheet(array &$aggregated, string $targetPeriod, array $bsMeta, array &$warnings): void
+    {
+        $cf = $this->loadCarryForwardBalanceSheetRows('dkk', $targetPeriod, 'Neraca Sementara Café DKK (carry-forward + audit & mutasi bank)');
+        if (! $cf['used_carry_forward']) {
+            return;
+        }
+
+        $bsRows = $cf['rows'];
+        $pnlSummary = $this->calculateSummary(array_values(array_filter(
+            $aggregated,
+            fn (array $r): bool => $r['period'] === $targetPeriod && ($r['report_type'] ?? 'pnl') === 'pnl'
+        )));
+        $netProfit = (float) ($pnlSummary['net_profit'] ?? 0.0);
+
+        $stockFallback = ['1014' => 'Stok Gudang', '1015' => 'Stok Bar & Dapur & Gelato'];
+        foreach ($bsMeta['audit_stock_by_code'] as $code => $val) {
+            $this->mutateTempBsRow($bsRows, 'asset', (string) $code, $stockFallback[(string) $code] ?? "Stok Audit {$code}", (float) $val, false, 'Audit Stok Café DKK');
+        }
+
+        $cashFallback = ['1001' => 'Kas Kasir', '1002' => 'Kas Belanja', '1003' => 'Kas Besar'];
+        foreach ($bsMeta['audit_cash_by_code'] as $code => $val) {
+            $this->mutateTempBsRow($bsRows, 'asset', (string) $code, $cashFallback[(string) $code] ?? "Kas Audit {$code}", (float) $val, false, 'Audit Kas Café DKK');
+        }
+
+        $bankFallback = [
+            '1004' => 'Bank BCA an Ivan Devianto',
+            '1005' => 'Bank BCA an PT Mekar Jetayu Auto Boga',
+            '1006' => 'Bank BCA an Ivan Devianto EDC',
+            '1007' => 'Bank BTN Ivan Devianto (0003 2015 0038 6446)',
+            '1009' => 'BRI Ivan Devianto',
+        ];
+        foreach ($bsMeta['bank_closing_by_code'] as $code => $val) {
+            $this->mutateTempBsRow($bsRows, 'asset', (string) $code, $bankFallback[(string) $code] ?? "Bank {$code}", (float) $val, false, 'Saldo akhir Mutasi Bank DKK');
+        }
+
+        if ($bsMeta['prior_gaji_paid'] > 0.001) {
+            $this->mutateTempBsRow($bsRows, 'liability', '2001', 'Hutang Gaji', -$bsMeta['prior_gaji_paid'], true, 'Pelunasan Hutang Gaji bulan lalu');
+        }
+        if ($bsMeta['prior_gudang_paid'] > 0.001) {
+            $this->mutateTempBsRow($bsRows, 'liability', '2002', 'Hutang Belanja Gudang Besar', -$bsMeta['prior_gudang_paid'], true, 'Pelunasan Hutang Gudang Besar bulan lalu');
+        }
+
+        $periodLabel = Carbon::parse($targetPeriod)->translatedFormat('F Y');
+        $this->mutateTempBsRow($bsRows, 'equity', '3099', "Laba {$periodLabel} (Sementara)", $netProfit, false, 'Laba (Rugi) Sementara P&L Café DKK');
+
+        foreach ($bsRows as $bsRow) {
+            $this->addAggregated(
+                $aggregated,
+                'dkk',
+                'DKK',
+                $targetPeriod,
+                'balance_sheet',
+                $bsRow['category'],
+                $bsRow['account_code'],
+                $bsRow['account_name'],
+                (float) $bsRow['amount'],
+                $bsRow['notes']
+            );
+        }
+
+        $warnings[] = 'Neraca Sementara Café DKK disusun apa adanya dari saldo bulan lalu + Stok/Kas Audit, saldo akhir 5 rekening aktif Mutasi Bank DKK, pelunasan hutang gaji/gudang lalu, & laba berjalan. Selisih Aktiva vs Pasiva tetap tampil bila masih ada tagihan akrual baru, depresiasi bulanan, atau mutasi rekening campuran.';
     }
 
     protected function readSheetCellFast(Worksheet $ws, string $coord): mixed
@@ -4129,6 +5265,14 @@ class TempImportService
         $info = [];
         $filesSummary = [];
         $hasBankMutation = false;
+        $bsMeta = [
+            'kas_besar_closing' => null,
+            'bank_closing_by_code' => [],
+            'bank_delta_by_code' => [],
+            'prior_receivables_paid' => 0.0,
+            'payables_paid' => [],
+            'inventaris_bought' => 0.0,
+        ];
 
         foreach ($files as $file) {
             $path = $file['path'];
@@ -4155,7 +5299,7 @@ class TempImportService
                 ]);
                 $ss = $reader->load($path);
 
-                $this->parseMbaVioKasBesarWorkbook($ss, $expectedUnitCode, $expectedEntityCode, $name, $targetPeriod, $dateFrom, $dateTo, $aggregated, $filesSummary, $info);
+                $this->parseMbaVioKasBesarWorkbook($ss, $expectedUnitCode, $expectedEntityCode, $name, $targetPeriod, $dateFrom, $dateTo, $aggregated, $filesSummary, $info, $bsMeta);
 
                 if (in_array('MUTASI BANK', $upperSheets, true)) {
                     $hasBankMutation = true;
@@ -4171,7 +5315,8 @@ class TempImportService
                         $aggregated,
                         $filesSummary,
                         $info,
-                        $warnings
+                        $warnings,
+                        $bsMeta
                     );
                 }
             } elseif (in_array('MUTASI BANK', $upperSheets, true)) {
@@ -4188,7 +5333,8 @@ class TempImportService
                     $aggregated,
                     $filesSummary,
                     $info,
-                    $warnings
+                    $warnings,
+                    $bsMeta
                 );
             } elseif (
                 str_contains($upperName, 'MUTASI')
@@ -4209,7 +5355,8 @@ class TempImportService
                     $aggregated,
                     $filesSummary,
                     $info,
-                    $warnings
+                    $warnings,
+                    $bsMeta
                 );
             } else {
                 $warnings[] = "File '{$name}' tidak dikenali sebagai KAS BESAR HO {$expectedEntityCode} maupun Mutasi Bank Mba Vio dan dilewati.";
@@ -4218,6 +5365,10 @@ class TempImportService
 
         if (! $hasBankMutation) {
             $warnings[] = "Mutasi Bank Mba Vio belum diunggah — biaya transfer rekening {$expectedEntityCode} (Gaji, Listrik, Sewa Tempat, dan HPP utama) belum masuk ke P&L sementara ini.";
+        }
+
+        if (! empty($aggregated)) {
+            $this->appendMbaVioTempBalanceSheet($expectedUnitCode, $expectedEntityCode, $targetPeriod, $aggregated, $bsMeta, $warnings);
         }
 
         return [
@@ -4249,7 +5400,8 @@ class TempImportService
         Carbon $dateTo,
         array &$aggregated,
         array &$filesSummary,
-        array &$info
+        array &$info,
+        array &$bsMeta = []
     ): void {
         $wsPendapatan = null;
         $wsKasBesar = null;
@@ -4310,6 +5462,10 @@ class TempImportService
                 $catLower = strtolower($cat);
                 $ketLower = strtolower($ket);
                 $kredit = $this->readSheetNumeric($wsKasBesar, 'E'.$r);
+                $rawSaldoKb = $wsKasBesar->getCell('F'.$r)->getCalculatedValue();
+                if ($rawSaldoKb !== null && $rawSaldoKb !== '' && is_numeric($rawSaldoKb)) {
+                    $bsMeta['kas_besar_closing'] = round((float) $rawSaldoKb, 2);
+                }
 
                 if ($kredit <= 0) {
                     continue;
@@ -4368,7 +5524,8 @@ class TempImportService
         array &$aggregated,
         array &$filesSummary,
         array &$info,
-        array &$warnings
+        array &$warnings,
+        array &$bsMeta = []
     ): void {
         $bankSheets = $unitCode === 'mohala'
             ? ['SIMAS M', 'NOBU M', 'BRI M', 'BTN M', 'CIMB M', 'BCA PT']
@@ -4422,7 +5579,8 @@ class TempImportService
                 $indonesianMonths,
                 $targetMonthNum,
                 $aggregated,
-                $stats
+                $stats,
+                $bsMeta
             );
         }
 
@@ -4442,7 +5600,8 @@ class TempImportService
                 $dateFrom,
                 $dateTo,
                 $aggregated,
-                $stats
+                $stats,
+                $bsMeta
             );
         }
 
@@ -4494,19 +5653,38 @@ class TempImportService
         array $indonesianMonths,
         int $targetMonthNum,
         array &$aggregated,
-        array &$stats
+        array &$stats,
+        array &$bsMeta = []
     ): void {
         $colMap = null;
         $sheetUsed = false;
+        $dedicatedBsCode = $unitCode === 'mohala'
+            ? match ($upperSheet) {
+                'SIMAS M' => '1003',
+                'NOBU M' => '1005',
+                'BRI M' => '1006',
+                default => null,
+            }
+        : match ($upperSheet) {
+            'BCA' => '1005',
+            'NOBU S' => '1007',
+            'BNI' => '1009',
+            'DANAMON S' => '1010',
+            default => null,
+        };
+        $bcaPtBsCode = $unitCode === 'mohala' ? '1004' : '1006';
 
         $this->readWorkbookSheetRows($filePath, $actualSheet, function (array $row, int $rowNum) use (
             &$colMap,
             &$sheetUsed,
             &$aggregated,
             &$stats,
+            &$bsMeta,
             $actualSheet,
             $upperSheet,
             $unitCode,
+            $dedicatedBsCode,
+            $bcaPtBsCode,
             $filename,
             $targetPeriod,
             $dateFrom,
@@ -4536,6 +5714,8 @@ class TempImportService
                             $detected['out'] = (int) $idx;
                         } elseif ($h === 'KREDIT') {
                             $detected['in'] = (int) $idx;
+                        } elseif ($h === 'SALDO') {
+                            $detected['saldo'] = (int) $idx;
                         }
                     }
 
@@ -4554,6 +5734,14 @@ class TempImportService
 
             $in = $this->cleanNumeric($row[$colMap['in']] ?? 0);
             $out = $this->cleanNumeric($row[$colMap['out']] ?? 0);
+
+            if ($dedicatedBsCode !== null && isset($colMap['saldo'])) {
+                $rawSaldo = $row[$colMap['saldo']] ?? null;
+                if ($rawSaldo !== null && $rawSaldo !== '' && is_numeric($rawSaldo) && ($in > 0.001 || $out > 0.001)) {
+                    $bsMeta['bank_closing_by_code'][$dedicatedBsCode] = round((float) $rawSaldo, 2);
+                }
+            }
+
             if ($in < 0.001 && $out < 0.001) {
                 return true;
             }
@@ -4602,6 +5790,7 @@ class TempImportService
 
                         return true;
                     }
+                    $bsMeta['bank_delta_by_code'][$bcaPtBsCode] = ($bsMeta['bank_delta_by_code'][$bcaPtBsCode] ?? 0.0) + ($in - $out);
                     if ($typeVal === 'MOHALA') {
                         $stats['skipped_non_pnl']++;
 
@@ -4613,6 +5802,7 @@ class TempImportService
 
                         return true;
                     }
+                    $bsMeta['bank_delta_by_code'][$bcaPtBsCode] = ($bsMeta['bank_delta_by_code'][$bcaPtBsCode] ?? 0.0) + ($in - $out);
                 }
             }
 
@@ -4629,6 +5819,13 @@ class TempImportService
                 || str_contains($setoranTgl, 'PEMINDAHAN')
                 || ($effType === '' && $in > 0 && ! str_contains($ket, 'BUNGA'))
             ) {
+                if ($effType === 'BAYAR HUTANG' && $out > 0.001) {
+                    $this->trackMbaVioPayablePayment($unitCode, $fullText, $out, $bsMeta);
+                } elseif ($effType === 'INVENTARIS' && $out > 0.001) {
+                    $bsMeta['inventaris_bought'] = ($bsMeta['inventaris_bought'] ?? 0.0) + $out;
+                } elseif ($effType === 'PIUTANG' && $in > 0.001) {
+                    $bsMeta['prior_receivables_paid'] = ($bsMeta['prior_receivables_paid'] ?? 0.0) + $in;
+                }
                 $stats['skipped_non_pnl']++;
 
                 return true;
@@ -4640,6 +5837,9 @@ class TempImportService
                 && isset($indonesianMonths[$periodTag])
                 && $indonesianMonths[$periodTag] !== $targetMonthNum
             ) {
+                if ($in > 0.001) {
+                    $bsMeta['prior_receivables_paid'] = ($bsMeta['prior_receivables_paid'] ?? 0.0) + $in;
+                }
                 $stats['skipped_prior_period']++;
 
                 return true;
@@ -4869,7 +6069,8 @@ class TempImportService
         array &$aggregated,
         array &$filesSummary,
         array &$info,
-        array &$warnings
+        array &$warnings,
+        array &$bsMeta = []
     ): void {
         $colMap = null;
         $includedTx = 0;
@@ -4890,6 +6091,7 @@ class TempImportService
             &$opexTotal,
             &$otherRevTotal,
             &$aggregated,
+            &$bsMeta,
             $unitCode,
             $entityCode,
             $filename,
@@ -4951,7 +6153,15 @@ class TempImportService
                 return true;
             }
 
+            $bankBsCode = $this->resolveMbaVioTemplateBankCode($unitCode, $bank);
+            if ($bankBsCode !== null) {
+                $bsMeta['bank_delta_by_code'][$bankBsCode] = ($bsMeta['bank_delta_by_code'][$bankBsCode] ?? 0.0) + ($in - $out);
+            }
+
             if (str_contains($asal, 'SEBELUMNYA') || str_contains($asal, 'PIUTANG LALU')) {
+                if ($in > 0.001) {
+                    $bsMeta['prior_receivables_paid'] = ($bsMeta['prior_receivables_paid'] ?? 0.0) + $in;
+                }
                 $skippedPrior++;
 
                 return true;
@@ -4962,6 +6172,11 @@ class TempImportService
                 || str_starts_with($jenis, 'PEMINDAHAN')
                 || str_starts_with($jenis, 'BELI ASET')
             ) {
+                if (str_starts_with($jenis, 'BAYAR HUTANG') && $out > 0.001) {
+                    $this->trackMbaVioPayablePayment($unitCode, "{$ket} {$jenis}", $out, $bsMeta);
+                } elseif (str_starts_with($jenis, 'BELI ASET') && $out > 0.001) {
+                    $bsMeta['inventaris_bought'] = ($bsMeta['inventaris_bought'] ?? 0.0) + $out;
+                }
                 $skippedNonPnl++;
 
                 return true;
@@ -5046,6 +6261,174 @@ class TempImportService
         if (! empty($notesParts)) {
             $info[] = "{$filename} ({$entityCode} Bank): ".implode('; ', $notesParts).'.';
         }
+    }
+
+    /**
+     * Petakan pilihan Rekening Bank pada Template Desember 2026 Mba Vio ke kode akun Neraca.
+     */
+    protected function resolveMbaVioTemplateBankCode(string $unitCode, string $upperBank): ?string
+    {
+        if ($unitCode === 'mohala') {
+            return match (true) {
+                str_contains($upperBank, 'SINARMAS') || str_contains($upperBank, '3333') => '1003',
+                str_contains($upperBank, 'BCA PT') => '1004',
+                str_contains($upperBank, 'NOBU') || str_contains($upperBank, '48693') => '1005',
+                str_contains($upperBank, 'BRI') || str_contains($upperBank, '9268') => '1006',
+                str_contains($upperBank, 'MANDIRI') => '1007',
+                default => null,
+            };
+        }
+
+        return match (true) {
+            str_contains($upperBank, 'BCA PT') => '1006',
+            str_contains($upperBank, 'BCA') || str_contains($upperBank, '1622') => '1005',
+            str_contains($upperBank, 'NOBU') || str_contains($upperBank, '48064') => '1007',
+            str_contains($upperBank, 'BNI') => '1009',
+            str_contains($upperBank, 'DANAMON') || str_contains($upperBank, '7700') => '1010',
+            default => null,
+        };
+    }
+
+    /**
+     * Catat pembayaran hutang bulan sebelumnya pada Mutasi Bank Mba Vio ke akun kewajiban terkait.
+     *
+     * @param  array<string, mixed>  $bsMeta
+     */
+    protected function trackMbaVioPayablePayment(string $unitCode, string $upperText, float $amount, array &$bsMeta): void
+    {
+        if ($unitCode === 'mohala') {
+            $code = match (true) {
+                str_contains($upperText, 'SANGRIA') || str_contains($upperText, 'GUDANG') => 'SANGRIA_COMBINED',
+                str_contains($upperText, 'GAJI') => '2005',
+                str_contains($upperText, 'LISTRIK') => '2006',
+                str_contains($upperText, 'PAJAK') => '2004',
+                default => '2007',
+            };
+        } else {
+            $code = match (true) {
+                str_contains($upperText, 'GAJI') => '2017',
+                str_contains($upperText, 'LISTRIK') => '2018',
+                str_contains($upperText, 'INTERNET') => '2019',
+                str_contains($upperText, 'GUDANG') => '2020',
+                str_contains($upperText, 'SEWA') => '2021',
+                str_contains($upperText, 'PAJAK') => '2016',
+                default => '2024',
+            };
+        }
+
+        $bsMeta['payables_paid'][$code] = ($bsMeta['payables_paid'][$code] ?? 0.0) + $amount;
+    }
+
+    /**
+     * Susun Neraca Sementara Sangria/Mohala berbasis carry-forward + saldo akhir Kas/Bank + pelunasan hutang & piutang.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, mixed>  $bsMeta
+     * @param  array<int, string>  $warnings
+     */
+    protected function appendMbaVioTempBalanceSheet(
+        string $unitCode,
+        string $entityCode,
+        string $targetPeriod,
+        array &$aggregated,
+        array $bsMeta,
+        array &$warnings
+    ): void {
+        $cf = $this->loadCarryForwardBalanceSheetRows($unitCode, $targetPeriod, "Neraca Sementara {$entityCode} (carry-forward + mutasi kas/bank)");
+        if (! $cf['used_carry_forward']) {
+            return;
+        }
+
+        $bsRows = $cf['rows'];
+        $pnlSummary = $this->calculateSummary(array_values(array_filter(
+            $aggregated,
+            fn (array $r): bool => $r['period'] === $targetPeriod && ($r['report_type'] ?? 'pnl') === 'pnl'
+        )));
+        $netProfit = (float) ($pnlSummary['net_profit'] ?? 0.0);
+
+        if (($bsMeta['kas_besar_closing'] ?? null) !== null) {
+            $kasHoCode = $unitCode === 'sangria' ? '1004' : '1002';
+            $this->mutateTempBsRow($bsRows, 'asset', $kasHoCode, 'Kas Setoran HO', (float) $bsMeta['kas_besar_closing'], false, "Saldo akhir KAS BESAR {$entityCode}");
+        }
+
+        $bankFallback = $unitCode === 'mohala'
+            ? [
+                '1003' => 'Bank Sinarmas an Albertus Adrian D',
+                '1004' => 'Bank BCA an PT MJAB',
+                '1005' => 'Bank Nobu an Hie Carolina',
+                '1006' => 'Bank BRI an Albertus Adrian D',
+                '1007' => 'Bank Mandiri an Albertus Adrian D',
+            ]
+            : [
+                '1005' => 'Bank BCA an Albertus Adrian D',
+                '1006' => 'Bank BCA an PT MJAB',
+                '1007' => 'Bank Nobu an Hie Carolina',
+                '1009' => 'Bank BNI an Albertus Adrian D',
+                '1010' => 'Bank Danamon an Albertus Adrian',
+            ];
+
+        foreach ($bsMeta['bank_closing_by_code'] ?? [] as $code => $val) {
+            $this->mutateTempBsRow($bsRows, 'asset', (string) $code, $bankFallback[(string) $code] ?? "Bank {$code}", (float) $val, false, "Saldo akhir Mutasi Bank {$entityCode}");
+        }
+        foreach ($bsMeta['bank_delta_by_code'] ?? [] as $code => $delta) {
+            $this->mutateTempBsRow($bsRows, 'asset', (string) $code, $bankFallback[(string) $code] ?? "Bank {$code}", (float) $delta, true, "Mutasi bersih Bank {$entityCode}");
+        }
+
+        if (($bsMeta['prior_receivables_paid'] ?? 0.0) > 0.001) {
+            $arCode = $unitCode === 'sangria' ? '1015' : '1010';
+            $arName = $unitCode === 'sangria' ? 'Pendapatan Lain" masuk Nov' : 'Pendapatan Lain-lain belum masuk Bank';
+            $this->mutateTempBsRow($bsRows, 'asset', $arCode, $arName, -(float) $bsMeta['prior_receivables_paid'], true, 'Pelunasan piutang lain-lain bulan lalu');
+        }
+
+        if (($bsMeta['inventaris_bought'] ?? 0.0) > 0.001) {
+            $assetCode = $unitCode === 'sangria' ? '1020' : '1014';
+            $this->mutateTempBsRow($bsRows, 'asset', $assetCode, 'Invetasi Awal', (float) $bsMeta['inventaris_bought'], true, 'Penambahan inventaris/aset Mutasi Bank');
+        }
+
+        $payablesPaid = $bsMeta['payables_paid'] ?? [];
+        if ($unitCode === 'mohala' && ! empty($payablesPaid['SANGRIA_COMBINED'])) {
+            $rem = (float) $payablesPaid['SANGRIA_COMBINED'];
+            unset($payablesPaid['SANGRIA_COMBINED']);
+            $bal2007 = 0.0;
+            foreach ($bsRows as $row) {
+                if (strtolower($row['category']) === 'liability' && (string) ($row['account_code'] ?? '') === '2007') {
+                    $bal2007 = max(0.0, (float) $row['amount']);
+                    break;
+                }
+            }
+            $pay2007 = $bal2007 > 0 ? min($rem, $bal2007) : $rem;
+            $payablesPaid['2007'] = ($payablesPaid['2007'] ?? 0.0) + $pay2007;
+            $leftover = round($rem - $pay2007, 2);
+            if ($leftover > 0.001) {
+                $payablesPaid['2008'] = ($payablesPaid['2008'] ?? 0.0) + $leftover;
+            }
+        }
+
+        foreach ($payablesPaid as $code => $paid) {
+            if ($paid > 0.001) {
+                $this->mutateTempBsRow($bsRows, 'liability', (string) $code, "Hutang {$code}", -(float) $paid, true, 'Pembayaran hutang bulan lalu');
+            }
+        }
+
+        $periodLabel = Carbon::parse($targetPeriod)->translatedFormat('F Y');
+        $this->mutateTempBsRow($bsRows, 'equity', '3099', "Laba {$periodLabel} (Sementara)", $netProfit, false, "Laba (Rugi) Sementara P&L {$entityCode}");
+
+        foreach ($bsRows as $bsRow) {
+            $this->addAggregated(
+                $aggregated,
+                $unitCode,
+                $entityCode,
+                $targetPeriod,
+                'balance_sheet',
+                $bsRow['category'],
+                $bsRow['account_code'],
+                $bsRow['account_name'],
+                (float) $bsRow['amount'],
+                $bsRow['notes']
+            );
+        }
+
+        $warnings[] = "Neraca Sementara {$entityCode} disusun apa adanya dari saldo bulan lalu + saldo akhir Kas Besar/rekening bank, pelunasan piutang & hutang lalu, serta laba berjalan. Selisih Aktiva vs Pasiva tetap tampil karena stok akhir audit & tagihan akrual baru bulan berjalan (Gaji/Listrik/Sewa/Gudang) belum termasuk.";
     }
 
     /**
