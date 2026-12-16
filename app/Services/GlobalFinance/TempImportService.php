@@ -41,8 +41,8 @@ class TempImportService
             'aqua' => [
                 'code' => 'aqua',
                 'business_unit_code' => 'aqua',
-                'title' => 'AQUA / MJS (DBE & BKUBTU)',
-                'subtitle' => 'DBE (Penjualan DPP per DO) dan/atau BKUBTU MJS (Biaya Operasional Applied)',
+                'title' => 'AQUA / MJS (DBE, BKUBTU & Harga HPP)',
+                'subtitle' => 'DBE (Omset), BKUBTU MJS (Biaya), & opsional Daftar Harga Beli (HARGA BARU) untuk HPP',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -613,17 +613,52 @@ class TempImportService
 
         $hasDbe = false;
         $hasBku = false;
+        $hasPriceList = false;
         $periodsFound = [];
         $aquaBsByPeriod = [];
+        $priceMap = [];
+        $priceFileNames = [];
+        $totalEstimatedCogs = 0.0;
 
+        $resolvedFiles = [];
         foreach ($files as $file) {
             $path = $file['path'];
             $name = $file['name'];
             $resolvedSheet = $this->resolveAquaSheetAndHeaders($path);
-            $targetSheetName = $resolvedSheet['sheetName'];
-            $headers = $resolvedSheet['headers'];
-            $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
+            $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $resolvedSheet['headers']);
             $headerJoined = implode('|', $upperHeaders);
+
+            if ($this->isAquaPriceListHeader($upperHeaders) && ! ((str_contains($headerJoined, 'ID DO') || str_contains($headerJoined, 'ID_DO')) && str_contains($headerJoined, 'DPP'))) {
+                $parsedPrices = $this->parseAquaPriceListWorkbook($path, $resolvedSheet['sheetName']);
+                if (! empty($parsedPrices)) {
+                    $hasPriceList = true;
+                    $priceMap = array_replace($priceMap, $parsedPrices);
+                    $priceFileNames[] = $name;
+                    $filesSummary[] = "{$name}: Daftar Harga Pokok HPP (".count($parsedPrices).' SKU)';
+                } else {
+                    $warnings[] = "File daftar harga '{$name}' tidak memiliki baris harga EXC/INC PPN yang terbaca.";
+                }
+
+                continue;
+            }
+
+            $resolvedFiles[] = [
+                'path' => $path,
+                'name' => $name,
+                'sheetName' => $resolvedSheet['sheetName'],
+                'upperHeaders' => $upperHeaders,
+                'headerJoined' => $headerJoined,
+            ];
+        }
+
+        $skuPriceCache = [];
+
+        foreach ($resolvedFiles as $meta) {
+            $path = $meta['path'];
+            $name = $meta['name'];
+            $targetSheetName = $meta['sheetName'];
+            $upperHeaders = $meta['upperHeaders'];
+            $headerJoined = $meta['headerJoined'];
 
             if ((str_contains($headerJoined, 'ID DO') || str_contains($headerJoined, 'ID_DO')) && str_contains($headerJoined, 'DPP')) {
                 $hasDbe = true;
@@ -633,19 +668,37 @@ class TempImportService
                 $cStatus = $colIdx['STATUS'] ?? $colIdx['SZSTATUS'] ?? null;
                 $cDpp = $colIdx['DPP'] ?? null;
                 $cTax = $colIdx['PAJAK'] ?? null;
+                $cProdName = $colIdx['PROD_NAME'] ?? $colIdx['NAMA_PRODUK'] ?? $colIdx['PRODUCT_NAME'] ?? null;
+                $cQty = $colIdx['QTY'] ?? null;
 
-                $stats = ['jual' => 0, 'retur' => 0, 'prodsupp' => 0, 'skipped_status' => 0, 'total_tax' => 0.0];
+                $stats = [
+                    'jual' => 0,
+                    'retur' => 0,
+                    'prodsupp' => 0,
+                    'skipped_status' => 0,
+                    'total_tax' => 0.0,
+                    'cogs_matched_dpp' => 0.0,
+                    'cogs_unmatched_dpp' => 0.0,
+                ];
+                $cogsByPeriod = [];
+                $unmatchedSkuNames = [];
 
                 $this->iterateFileRows($path, function (array $row) use (
                     &$aggregated,
                     &$stats,
                     &$periodsFound,
                     &$aquaBsByPeriod,
+                    &$cogsByPeriod,
+                    &$unmatchedSkuNames,
+                    &$skuPriceCache,
                     $cDate,
                     $cTipe,
                     $cStatus,
                     $cDpp,
                     $cTax,
+                    $cProdName,
+                    $cQty,
+                    $priceMap,
                     $targetPeriod,
                     $filterTargetPeriod,
                     $name
@@ -683,6 +736,7 @@ class TempImportService
                         return;
                     }
 
+                    $signedDpp = $tipe === 'RETUR' ? -abs($dpp) : $dpp;
                     if ($tipe === 'RETUR') {
                         $stats['retur']++;
                         $val = -abs($dpp);
@@ -697,11 +751,69 @@ class TempImportService
                         $aquaBsByPeriod[$rowPeriod]['dbe_tax'] = ($aquaBsByPeriod[$rowPeriod]['dbe_tax'] ?? 0.0) + $tax;
                     }
                     $stats['total_tax'] += $tax;
+
+                    if (! empty($priceMap) && $cProdName !== null && $cQty !== null && in_array($tipe, ['JUAL', 'RETUR', ''], true)) {
+                        $prodName = strtoupper(trim((string) ($row[$cProdName] ?? '')));
+                        $qty = $this->cleanNumeric($row[$cQty] ?? 0);
+                        if ($prodName !== '' && abs($qty) > 0.0001) {
+                            if (! isset($skuPriceCache[$prodName])) {
+                                $skuPriceCache[$prodName] = $this->matchAquaPriceEntry($prodName, $priceMap);
+                            }
+                            $matchedPrice = $skuPriceCache[$prodName];
+                            if ($matchedPrice['price'] > 0.0) {
+                                $sign = $tipe === 'RETUR' ? -1.0 : 1.0;
+                                $cost = $sign * abs($qty) * $matchedPrice['factor'] * $matchedPrice['price'];
+                                $bucket = $matchedPrice['bucket'];
+                                $cogsByPeriod[$rowPeriod][$bucket] = ($cogsByPeriod[$rowPeriod][$bucket] ?? 0.0) + $cost;
+                                $stats['cogs_matched_dpp'] += $signedDpp;
+                            } else {
+                                $stats['cogs_unmatched_dpp'] += $signedDpp;
+                                $unmatchedSkuNames[$prodName] = true;
+                            }
+                        }
+                    }
                 }, $targetSheetName);
 
                 $sheetTag = $targetSheetName !== null ? " [sheet: {$targetSheetName}]" : '';
                 $filesSummary[] = "{$name}{$sheetTag}: DBE Penjualan ({$stats['jual']} baris JUAL, {$stats['retur']} RETUR, {$stats['prodsupp']} PRODSUPP bonus diabaikan)";
                 $info[] = 'Nilai diambil dari kolom DPP (sebelum PPN); total Pajak/PPN keluaran pada DBE sebesar Rp '.number_format($stats['total_tax'], 0, ',', '.').' tidak dimasukkan ke omset P&L.';
+
+                if (! empty($cogsByPeriod)) {
+                    $priceSourceNote = 'Estimasi HPP DBE × '.implode(', ', $priceFileNames);
+                    $mainCogsSum = 0.0;
+                    $jugCogsSum = 0.0;
+
+                    foreach ($cogsByPeriod as $cogsPeriod => $buckets) {
+                        $mainCost = round((float) ($buckets['main'] ?? 0.0), 2);
+                        $jugAquaCost = round((float) ($buckets['jug_aqua'] ?? 0.0), 2);
+                        $jugVitCost = round((float) ($buckets['jug_vit'] ?? 0.0), 2);
+
+                        if (abs($mainCost) >= 0.01) {
+                            $this->addAggregated($aggregated, 'aqua', 'MJS', $cogsPeriod, 'pnl', 'cogs', '5000-01-001', 'Harga Pokok Penjualan (Estimasi HPP)', $mainCost, $priceSourceNote);
+                            $mainCogsSum += $mainCost;
+                        }
+                        if (abs($jugAquaCost) >= 0.01) {
+                            $this->addAggregated($aggregated, 'aqua', 'MJS', $cogsPeriod, 'pnl', 'cogs', '5000-02-001', 'HPP Galon Kosong Aqua (Estimasi)', $jugAquaCost, $priceSourceNote);
+                            $jugCogsSum += $jugAquaCost;
+                        }
+                        if (abs($jugVitCost) >= 0.01) {
+                            $this->addAggregated($aggregated, 'aqua', 'MJS', $cogsPeriod, 'pnl', 'cogs', '5000-02-002', 'HPP Galon Kosong VIT (Estimasi)', $jugVitCost, $priceSourceNote);
+                            $jugCogsSum += $jugVitCost;
+                        }
+
+                        $periodCogsTotal = round($mainCost + $jugAquaCost + $jugVitCost, 2);
+                        $totalEstimatedCogs += $periodCogsTotal;
+                        $aquaBsByPeriod[$cogsPeriod]['estimated_cogs'] = ($aquaBsByPeriod[$cogsPeriod]['estimated_cogs'] ?? 0.0) + $periodCogsTotal;
+                    }
+
+                    $netDppTotal = $stats['cogs_matched_dpp'] + $stats['cogs_unmatched_dpp'];
+                    $covPct = $netDppTotal > 0 ? round(($stats['cogs_matched_dpp'] / $netDppTotal) * 100, 1) : 100.0;
+                    $info[] = 'Estimasi HPP dari Daftar Harga: Produk Utama Rp '.number_format($mainCogsSum, 0, ',', '.')
+                        .', Galon Kosong Rp '.number_format($jugCogsSum, 0, ',', '.')
+                        ." (cakupan {$covPct}% omset"
+                        .($stats['cogs_unmatched_dpp'] > 0 ? '; SKU non-daftar seperti '.implode(', ', array_slice(array_keys($unmatchedSkuNames), 0, 2)).' Rp '.number_format($stats['cogs_unmatched_dpp'], 0, ',', '.').' belum punya harga beli' : '')
+                        .').';
+                }
             } elseif (str_contains($headerJoined, 'SZDOCSTATUS') || str_contains($headerJoined, 'NAMA_TRANSAKSI')) {
                 $hasBkuCol = in_array('BKU', $upperHeaders, true);
                 $hasBtuCol = in_array('BTU', $upperHeaders, true);
@@ -819,13 +931,20 @@ class TempImportService
             }
         }
 
+        if ($hasPriceList && ! $hasDbe) {
+            $warnings[] = 'Daftar Harga HPP ('.implode(', ', $priceFileNames).') diunggah tanpa file DBE — sertakan file DBE agar estimasi HPP (COGS) dapat dihitung.';
+        }
         if (! $hasBku) {
             $warnings[] = 'File BKUBTU MJS tidak ikut diunggah pada batch ini — hanya Omset (DBE) yang diperbarui (Biaya Operasional yang sudah tersimpan tetap aman).';
         }
         if (! $hasDbe) {
             $warnings[] = 'File DBE tidak ikut diunggah pada batch ini — hanya Biaya Operasional (BKUBTU) yang diperbarui (Omset DBE yang sudah tersimpan tetap aman).';
         }
-        $warnings[] = 'HPP (5000-01-001) & Gaji/Penyusutan HO tidak tersedia di DBE/BKUBTU, sehingga Laba Kotor sementara masih sebelum HPP.';
+        if ($totalEstimatedCogs > 0.01) {
+            $warnings[] = 'HPP (5000-01-001/02-001/02-002) menggunakan estimasi Qty DBE × Daftar Harga Beli; penyesuaian selisih stock opname & Gaji/Penyusutan HO tetap menunggu Closing resmi.';
+        } else {
+            $warnings[] = 'HPP (5000-01-001) & Gaji/Penyusutan HO tidak tersedia di DBE/BKUBTU, sehingga Laba Kotor sementara masih sebelum HPP (tambahkan file HARGA BARU untuk estimasi HPP).';
+        }
 
         if ($hasDbe && $hasBku && ! empty($aggregated)) {
             $this->appendAquaTempBalanceSheet($aggregated, $aquaBsByPeriod, $warnings);
@@ -4272,6 +4391,7 @@ class TempImportService
             $opexOut = (float) ($m['bku_opex_out'] ?? 0.0);
             $taxPaid = (float) ($m['bku_tax_paid'] ?? 0.0);
             $assetPaid = (float) ($m['bku_asset_paid'] ?? 0.0);
+            $estimatedCogs = round((float) ($m['estimated_cogs'] ?? 0.0), 2);
 
             $arDelta = round(($dbeDpp + $dbeTax) - $arCollected, 2);
             $cashDelta = round($arCollected - ($opexOut + $taxPaid + $assetPaid), 2);
@@ -4279,6 +4399,9 @@ class TempImportService
 
             $this->mutateTempBsRow($bsRows, 'asset', 'A.2', 'Kas Di Bank', $cashDelta, true, 'Mutasi bersih BKU-BTU');
             $this->mutateTempBsRow($bsRows, 'asset', 'B.1', 'Piutang Dagang Outlet', $arDelta, true, 'Omset bruto DBE dikurangi pelunasan piutang 1301xx BKU');
+            if (abs($estimatedCogs) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'asset', 'D.1', 'Persediaan Barang Dagang', -$estimatedCogs, true, 'Estimasi pemakaian persediaan (HPP DBE × Harga Beli)');
+            }
             if (abs($assetPaid) >= 0.01) {
                 $this->mutateTempBsRow($bsRows, 'asset', 'G.1', 'Fixed Asset dan Penyusutannya', $assetPaid, true, 'Pembelian inventaris 822006 BKU');
             }
@@ -4302,7 +4425,10 @@ class TempImportService
         }
 
         if ($anyBuilt) {
-            $warnings[] = 'Neraca Sementara AQUA disusun dari saldo bulan lalu + faktur DBE (Piutang & PPN Keluaran) + kas masuk/keluar BKU-BTU (pelunasan piutang 1301xx, pajak 3108xx, inventaris 822006, biaya BKU) + Laba Berjalan. Mutasi pembelian DO/stok akhir ke Pabrik TIV & mutasi transfer kas pusat baru lengkap saat Closing resmi.';
+            $hasEstimatedCogs = collect($aquaBsByPeriod)->sum(fn (array $m): float => (float) ($m['estimated_cogs'] ?? 0.0)) >= 0.01;
+            $warnings[] = $hasEstimatedCogs
+                ? 'Neraca Sementara AQUA disusun dari saldo bulan lalu + faktur DBE (Piutang & PPN Keluaran) + pemakaian Persediaan D.1 (estimasi HPP) + kas masuk/keluar BKU-BTU (pelunasan piutang 1301xx, pajak 3108xx, inventaris 822006, biaya BKU) + Laba Berjalan. Mutasi Pembelian DO masuk (Hutang Dagang Principal H), Stock Opname akhir, & transfer bank pusat baru lengkap saat Closing resmi.'
+                : 'Neraca Sementara AQUA disusun dari saldo bulan lalu + faktur DBE (Piutang & PPN Keluaran) + kas masuk/keluar BKU-BTU (pelunasan piutang 1301xx, pajak 3108xx, inventaris 822006, biaya BKU) + Laba Berjalan. Mutasi pembelian DO/stok akhir ke Pabrik TIV & mutasi transfer kas pusat baru lengkap saat Closing resmi.';
         }
     }
 
@@ -7203,11 +7329,13 @@ class TempImportService
     {
         $firstHeaders = $this->readFirstRowHeaders($filePath);
         $isAquaHeader = function (array $headers): bool {
-            $joined = implode('|', array_map(fn (string $h): string => strtoupper(trim($h)), $headers));
+            $upper = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
+            $joined = implode('|', $upper);
 
             return ((str_contains($joined, 'ID DO') || str_contains($joined, 'ID_DO')) && str_contains($joined, 'DPP'))
                 || str_contains($joined, 'SZDOCSTATUS')
-                || str_contains($joined, 'NAMA_TRANSAKSI');
+                || str_contains($joined, 'NAMA_TRANSAKSI')
+                || $this->isAquaPriceListHeader($upper);
         };
 
         if ($isAquaHeader($firstHeaders)) {
@@ -7225,7 +7353,245 @@ class TempImportService
             }
         }
 
+        foreach ($sheetNames as $sheetName) {
+            $matchedRowHeaders = null;
+            $this->readWorkbookSheetRows($filePath, $sheetName, function (array $row, int $rowNum) use (&$matchedRowHeaders): bool {
+                $upper = array_map(fn (mixed $v): string => strtoupper(trim((string) $v)), $row);
+                if ($this->isAquaPriceListHeader($upper)) {
+                    $matchedRowHeaders = array_map(fn (mixed $v): string => trim((string) $v), $row);
+
+                    return false;
+                }
+
+                return $rowNum < 6;
+            });
+
+            if ($matchedRowHeaders !== null) {
+                return ['sheetName' => $sheetName, 'headers' => $matchedRowHeaders];
+            }
+        }
+
         return ['sheetName' => null, 'headers' => $firstHeaders];
+    }
+
+    /**
+     * Cek apakah baris header merupakan tabel daftar harga pokok AQUA (kolom EXC PPN / INC PPN).
+     *
+     * @param  array<int, string>  $upperHeaders
+     */
+    protected function isAquaPriceListHeader(array $upperHeaders): bool
+    {
+        $joined = implode('|', $upperHeaders);
+
+        return str_contains($joined, 'EXC PPN')
+            || str_contains($joined, 'EXCL PPN')
+            || (str_contains($joined, 'INC PPN') && ! str_contains($joined, 'ID DO') && ! str_contains($joined, 'ID_DO'));
+    }
+
+    /**
+     * Baca daftar harga beli satuan per produk (EXC PPN) dari file HARGA BARU PER ... xlsx.
+     *
+     * @return array<string, float>
+     */
+    protected function parseAquaPriceListWorkbook(string $path, ?string $sheetName = null): array
+    {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadDataOnly(true);
+        if ($sheetName !== null && method_exists($reader, 'setLoadSheetsOnly')) {
+            $reader->setLoadSheetsOnly([$sheetName]);
+        }
+
+        $spreadsheet = $reader->load($path);
+        $ws = $sheetName !== null ? ($spreadsheet->getSheetByName($sheetName) ?? $spreadsheet->getSheet(0)) : $spreadsheet->getSheet(0);
+        $maxRow = $ws->getHighestDataRow();
+        $maxCol = Coordinate::columnIndexFromString($ws->getHighestDataColumn());
+
+        $headerRow = null;
+        $excCol = null;
+        $incCol = null;
+        $nameCol = null;
+
+        for ($r = 1; $r <= min(10, $maxRow); $r++) {
+            $rowUpper = [];
+            for ($c = 1; $c <= $maxCol; $c++) {
+                $val = $ws->getCell(Coordinate::stringFromColumnIndex($c).$r)->getCalculatedValue();
+                $rowUpper[$c] = strtoupper(trim((string) $val));
+            }
+
+            if ($this->isAquaPriceListHeader(array_values($rowUpper))) {
+                $headerRow = $r;
+                foreach ($rowUpper as $colIdx => $label) {
+                    if ($excCol === null && str_contains($label, 'EXC') && str_contains($label, 'PPN')) {
+                        $excCol = $colIdx;
+                    } elseif ($incCol === null && str_contains($label, 'INC') && str_contains($label, 'PPN')) {
+                        $incCol = $colIdx;
+                    } elseif ($nameCol === null && (str_contains($label, 'PRODUK') || str_contains($label, 'NAMA') || str_contains($label, 'ITEM') || str_contains($label, 'BARANG'))) {
+                        $nameCol = $colIdx;
+                    }
+                }
+                if ($nameCol === null) {
+                    $refCol = $excCol ?? $incCol ?? 3;
+                    $nameCol = max(1, $refCol - 1);
+                }
+
+                break;
+            }
+        }
+
+        $prices = [];
+        if ($headerRow !== null && ($excCol !== null || $incCol !== null)) {
+            for ($r = $headerRow + 1; $r <= $maxRow; $r++) {
+                $skuRaw = $ws->getCell(Coordinate::stringFromColumnIndex($nameCol).$r)->getCalculatedValue();
+                $sku = strtoupper(trim((string) $skuRaw));
+                if ($sku === '' || str_starts_with($sku, 'TOTAL')) {
+                    continue;
+                }
+
+                $exc = $excCol !== null ? $this->cleanNumeric($ws->getCell(Coordinate::stringFromColumnIndex($excCol).$r)->getCalculatedValue()) : 0.0;
+                $inc = $incCol !== null ? $this->cleanNumeric($ws->getCell(Coordinate::stringFromColumnIndex($incCol).$r)->getCalculatedValue()) : 0.0;
+
+                if ($exc <= 0.0 && $inc > 0.0) {
+                    $exc = round($inc / 1.11, 6);
+                }
+
+                if ($exc > 0.0) {
+                    $prices[$sku] = $exc;
+                }
+            }
+        }
+
+        $spreadsheet->disconnectWorksheets();
+        unset($spreadsheet);
+
+        return $prices;
+    }
+
+    /**
+     * Cocokkan nama SKU dari DBE terhadap daftar harga pokok (termasuk konversi eceran/galon kosong).
+     *
+     * @param  array<string, float>  $priceMap
+     * @return array{price: float, factor: float, bucket: string}
+     */
+    protected function matchAquaPriceEntry(string $prodName, array $priceMap): array
+    {
+        $u = strtoupper(trim($prodName));
+        if ($u === '' || str_contains($u, 'SGM') || str_contains($u, 'TISSUE') || str_starts_with($u, 'FOC')) {
+            return ['price' => 0.0, 'factor' => 0.0, 'bucket' => 'main'];
+        }
+
+        if (isset($priceMap[$u])) {
+            $bucket = str_contains($u, 'JUG ')
+                ? (str_contains($u, 'VIT') ? 'jug_vit' : 'jug_aqua')
+                : 'main';
+
+            return ['price' => $priceMap[$u], 'factor' => 1.0, 'bucket' => $bucket];
+        }
+
+        if (str_contains($u, 'EMPTY BOTTLE') || str_contains($u, '5GLN BTL') || str_contains($u, '5GALLON BTL')) {
+            $isVit = str_contains($u, 'VIT');
+            $jugKey = $isVit ? 'JUG VIT 19L PC 55 MM' : 'JUG AQUA 19L PC 55 MM';
+            $jugPrice = $priceMap[$jugKey] ?? 0.0;
+            if ($jugPrice <= 0.0) {
+                foreach ($priceMap as $pk => $pv) {
+                    if (str_contains($pk, 'JUG') && (($isVit && str_contains($pk, 'VIT')) || (! $isVit && str_contains($pk, 'AQUA')))) {
+                        $jugPrice = $pv;
+                        break;
+                    }
+                }
+            }
+
+            return ['price' => $jugPrice, 'factor' => 1.0, 'bucket' => $isVit ? 'jug_vit' : 'jug_aqua'];
+        }
+
+        if (str_contains($u, '5GLN ISI') || str_contains($u, '5 GALLON')) {
+            $isVit = str_contains($u, 'VIT');
+            $key = $isVit ? '5 GALLON VIT LOCAL' : '5 GALLON AQUA LOCAL';
+            $gallonPrice = $priceMap[$key] ?? 0.0;
+            if ($gallonPrice <= 0.0) {
+                foreach ($priceMap as $pk => $pv) {
+                    if (str_contains($pk, '5 GALLON') && (($isVit && str_contains($pk, 'VIT')) || (! $isVit && str_contains($pk, 'AQUA')))) {
+                        $gallonPrice = $pv;
+                        break;
+                    }
+                }
+            }
+
+            return ['price' => $gallonPrice, 'factor' => 1.0, 'bucket' => 'main'];
+        }
+
+        if (str_contains($u, '10L')) {
+            foreach ($priceMap as $pk => $pv) {
+                if (str_contains($pk, '10L')) {
+                    return ['price' => $pv, 'factor' => 1.0, 'bucket' => 'main'];
+                }
+            }
+        }
+
+        $packQty = preg_match('/1\s*X\s*(\d+)/', $u, $pm) === 1 ? (int) $pm[1] : null;
+        $brand = str_contains($u, 'MIZONE') ? 'MIZONE' : (str_contains($u, 'VIT') ? 'VIT' : 'AQUA');
+
+        if ($brand === 'MIZONE') {
+            $needle = match (true) {
+                str_contains($u, 'LYCHEE') => 'LYCHEE',
+                str_contains($u, 'COCO') => 'COCO',
+                str_contains($u, 'CRANBERRY') => 'CRANBERRY',
+                default => null,
+            };
+            if ($needle !== null) {
+                foreach ($priceMap as $pk => $pv) {
+                    if (str_contains($pk, 'MIZONE') && str_contains($pk, $needle)) {
+                        $basePack = preg_match('/1\s*X\s*(\d+)/', $pk, $bm) === 1 ? (int) $bm[1] : 12;
+                        $factor = ($packQty !== null && $basePack > 1 && $packQty !== $basePack) ? ($packQty / $basePack) : 1.0;
+
+                        return ['price' => $pv, 'factor' => $factor, 'bucket' => 'main'];
+                    }
+                }
+            }
+        }
+
+        if (preg_match('/(\d{3,4})\s*ML/', $u, $mlMatch) === 1) {
+            $mlToken = $mlMatch[1].'ML';
+            $candidates = [];
+            foreach ($priceMap as $pk => $pv) {
+                if (str_contains($pk, $brand) && str_contains($pk, $mlToken)) {
+                    $candidates[$pk] = $pv;
+                }
+            }
+
+            $chosen = null;
+            foreach (['GOSOK', 'REFLECTIONS', 'CUBE'] as $variantTag) {
+                if (str_contains($u, $variantTag)) {
+                    foreach ($candidates as $pk => $pv) {
+                        if (str_contains($pk, $variantTag)) {
+                            $chosen = $pk;
+                            break 2;
+                        }
+                    }
+                }
+            }
+
+            if ($chosen === null) {
+                foreach ($candidates as $pk => $pv) {
+                    if (! str_contains($pk, 'GOSOK') && ! str_contains($pk, 'CUBE') && ! str_contains($pk, 'REFLECTIONS')) {
+                        $chosen = $pk;
+                        break;
+                    }
+                }
+            }
+
+            if ($chosen === null && ! empty($candidates)) {
+                $chosen = array_key_first($candidates);
+            }
+
+            if ($chosen !== null) {
+                $basePack = preg_match('/1\s*X\s*(\d+)/', $chosen, $bm) === 1 ? (int) $bm[1] : 1;
+                $factor = ($packQty !== null && $basePack > 1 && $packQty !== $basePack) ? ($packQty / $basePack) : 1.0;
+
+                return ['price' => $priceMap[$chosen], 'factor' => $factor, 'bucket' => 'main'];
+            }
+        }
+
+        return ['price' => 0.0, 'factor' => 0.0, 'bucket' => 'main'];
     }
 
     /**

@@ -2413,6 +2413,95 @@ class TempImportTest extends TestCase
         @unlink($zipPath);
     }
 
+    public function test_aqua_estimates_cogs_and_inventory_usage_from_price_list_with_dbe_and_bku(): void
+    {
+        foreach ([
+            ['category' => 'asset', 'account_code' => 'A.2', 'account_name' => 'Kas Di Bank', 'amount' => 100000000],
+            ['category' => 'asset', 'account_code' => 'B.1', 'account_name' => 'Piutang Dagang Outlet', 'amount' => 200000000],
+            ['category' => 'asset', 'account_code' => 'D.1', 'account_name' => 'Persediaan Barang Dagang', 'amount' => 500000000],
+            ['category' => 'liability', 'account_code' => 'I', 'account_name' => 'Hutang Pajak', 'amount' => 50000000],
+            ['category' => 'equity', 'account_code' => null, 'account_name' => 'Retained Earning', 'amount' => 700000000],
+            ['category' => 'equity', 'account_code' => null, 'account_name' => 'Current Year income/(losses)', 'amount' => 50000000],
+        ] as $row) {
+            GlobalFinancialRecord::create(array_merge($row, [
+                'business_unit_code' => 'aqua',
+                'entity_code' => 'MJS',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]));
+        }
+
+        // Price list with blank Row 1 and formula in EXC PPN column (=D/1.11)
+        $pricePath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setCellValue('C2', 'EXC PPN')->setCellValue('D2', 'INC PPN');
+            $ws->setCellValue('B3', '1500ML AQUA LOCAL 1X12')->setCellValue('C3', 40000)->setCellValue('D3', 44400);
+            $ws->setCellValue('B4', '5 GALLON AQUA LOCAL')->setCellValue('C4', 10000)->setCellValue('D4', 11100);
+            $ws->setCellValue('B5', 'JUG AQUA 19L PC 55 MM')->setCellValue('C5', '=D5/1.11')->setCellValue('D5', 44400);
+            $ws->setCellValue('B6', 'JUG VIT 19L PC 55 MM')->setCellValue('C6', 40000)->setCellValue('D6', 44400);
+        }, 'HARGA BARU PER NOV 2026.xlsx');
+
+        $dbePath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['Id Do', 'Tanggal DO', 'Prod_Name', 'Qty', 'DPP', 'Pajak', 'STATUS', 'Tipe_ItemOrder'], null, 'A1');
+            // 1000 * 40,000 = 40,000,000
+            $ws->fromArray(['DO-1', '05/11/2026', 'AQUA 1500ML 1X12', 1000, 60000000, 6600000, 'Applied', 'JUAL'], null, 'A2');
+            // Retail eceran 1X1: 24 pcs = 2 karton * 40,000 = 80,000
+            $ws->fromArray(['DO-2', '06/11/2026', 'AQUA 1500ML 1X1', 24, 120000, 13200, 'Applied', 'JUAL'], null, 'A3');
+            // 2000 * 10,000 = 20,000,000; Retur -100 * 10,000 = -1,000,000
+            $ws->fromArray(['DO-3', '07/11/2026', 'AQUA 5GLN ISI', 2000, 35000000, 3850000, 'Applied', 'JUAL'], null, 'A4');
+            $ws->fromArray(['DO-4', '08/11/2026', 'AQUA 5GLN ISI', -100, -1750000, -192500, 'Applied', 'RETUR'], null, 'A5');
+            // Empty bottles: 100 Aqua @40,000 = 4,000,000; 50 VIT @40,000 = 2,000,000
+            $ws->fromArray(['DO-5', '09/11/2026', 'EMPTY BOTTLE AQUA 5 GALLON', 100, 4200000, 462000, 'Applied', 'JUAL'], null, 'A6');
+            $ws->fromArray(['DO-6', '10/11/2026', 'VIT 5GLN BTL', 50, 2100000, 231000, 'Applied', 'JUAL'], null, 'A7');
+            // PRODSUPP bonus and unlisted SGM must not crash or double-count
+            $ws->fromArray(['DO-7', '11/11/2026', 'AQUA TISSUE 1X1', 500, 0, 0, 'Applied', 'PRODSUPP'], null, 'A8');
+            $ws->fromArray(['DO-8', '12/11/2026', 'SGM VITAGROW CHOCO 35G', 10, 300000, 33000, 'Applied', 'JUAL'], null, 'A9');
+        }, 'DBE NOV 2026.xlsx');
+
+        $bkuPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Sheet');
+            $ws->fromArray(['szDocStatus', 'dtmDoc', 'BKU', 'szAccountId', 'decAmount', 'NAMA_TRANSAKSI'], null, 'A1');
+            $ws->fromArray(['Applied', 46331, 'IN', '130112', -80000000, 'PIUTANG DAGANG DIRECT TUNAI'], null, 'A2');
+            $ws->fromArray(['Applied', 46332, 'OUT', '821001', 10000000, 'GAJI DAN TUNJANGAN'], null, 'A3');
+        }, '11. BKU - BTU MJS NOV 2026.xlsx');
+
+        $preview = app(TempImportService::class)->previewTempImport('aqua', [
+            ['path' => $dbePath, 'name' => 'DBE NOV 2026.xlsx'],
+            ['path' => $pricePath, 'name' => 'HARGA BARU PER NOV 2026.xlsx'],
+            ['path' => $bkuPath, 'name' => '11. BKU - BTU MJS NOV 2026.xlsx'],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        // Main HPP = 40M + 80k + 20M - 1M = 59.08M; Jug Aqua = 4M; Jug VIT = 2M => Total COGS = 65.08M
+        $cogsRows = collect($preview['records'])->where('report_type', 'pnl')->where('category', 'cogs')->keyBy('account_code');
+        $this->assertEqualsWithDelta(59080000.0, (float) $cogsRows['5000-01-001']['amount'], 0.01);
+        $this->assertEqualsWithDelta(4000000.0, (float) $cogsRows['5000-02-001']['amount'], 0.01);
+        $this->assertEqualsWithDelta(2000000.0, (float) $cogsRows['5000-02-002']['amount'], 0.01);
+        $this->assertEqualsWithDelta(65080000.0, (float) $preview['summary']['cogs'], 0.01);
+
+        // Revenue = 60M + 0.12M + 35M - 1.75M + 4.2M + 2.1M + 0.3M = 99.97M; Opex = 10M => Net Profit = 24.89M
+        $this->assertEqualsWithDelta(99970000.0, (float) $preview['summary']['revenue'], 0.01);
+        $this->assertEqualsWithDelta(24890000.0, (float) $preview['summary']['net_profit'], 0.01);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet');
+        $byCode = $bs->keyBy('account_code');
+        $curIncome = $bs->firstWhere('account_name', 'Current Year income/(losses)');
+
+        // Inventory D.1 = 500M - 65.08M = 434.92M; Equity Current Year Income = 50M + 24.89M = 74.89M
+        $this->assertEqualsWithDelta(434920000.0, (float) $byCode['D.1']['amount'], 0.01);
+        $this->assertEqualsWithDelta(74890000.0, (float) $curIncome['amount'], 0.01);
+
+        $diff = (float) $preview['summary']['asset'] - ((float) $preview['summary']['liability'] + (float) $preview['summary']['equity']);
+        $this->assertEqualsWithDelta(0.0, $diff, 0.01);
+
+        @unlink($pricePath);
+        @unlink($dbePath);
+        @unlink($bkuPath);
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */

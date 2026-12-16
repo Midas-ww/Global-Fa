@@ -537,8 +537,8 @@ const TEMP_MODE_HINTS = {
     },
     aqua: {
         multi: true,
-        headline: 'Pilih file DBE (Omset) dan/atau BKUBTU MJS (Biaya) (.xlsx)',
-        hint: 'Bisa unggah 1 file DBE saja, 1 file BKUBTU saja, atau keduanya sekaligus'
+        headline: 'Pilih file DBE (Omset), BKUBTU MJS (Biaya), & Daftar Harga HPP (.xlsx)',
+        hint: 'Unggah DBE + BKU-BTU + HARGA BARU bersamaan agar Omset, Biaya, Estimasi HPP, & Neraca Sementara terhitung sekaligus'
     },
     fmcg: {
         multi: true,
