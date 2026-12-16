@@ -890,4 +890,148 @@ class UnifiedExcelIngestionTest extends TestCase
             ->count();
         $this->assertSame(0, $rawFormulaRows);
     }
+
+    public function test_combined_mjsm_oct_format_previews_and_ingests_abc_ccod_and_bs_cleanly(): void
+    {
+        $user = User::factory()->create([
+            'email' => 'superadmin@mjg.com',
+            'name' => 'Super Admin',
+        ]);
+        GlobalBusinessUnit::firstOrCreate(['code' => 'abc'], ['name' => 'ABC', 'data_source' => 'excel', 'is_active' => true]);
+        GlobalBusinessUnit::firstOrCreate(['code' => 'ccod'], ['name' => 'CCOD', 'data_source' => 'excel', 'is_active' => true]);
+
+        $spreadsheet = new Spreadsheet;
+        $pl = $spreadsheet->getActiveSheet();
+        $pl->setTitle('PL Depo October 26');
+        $pl->setCellValue('F1', 'PT. Mekar Jaya Sentosa Multikarya');
+        $pl->setCellValue('F2', 'Profit & Loss Depo');
+        $pl->setCellValue('F3', 'October 2026');
+        $pl->setCellValue('A5', 'GL Account No.');
+        $pl->setCellValue('B5', 'Descriptions');
+        $pl->setCellValue('I5', 'Oct 2026');
+        $pl->setCellValue('I6', 'SMG');
+        $pl->setCellValue('J6', 'CCOD PTI');
+        $pl->setCellValue('K6', 'CCOD CRB');
+        $pl->setCellValue('L6', 'HO');
+        $pl->setCellValue('M6', 'Total');
+
+        $pl->setCellValue('A10', '4000-01-01');
+        $pl->setCellValue('E10', 'Penjualan Reguler');
+        $pl->setCellValue('I10', 1000000000);
+        $pl->setCellValue('J10', 2500000000);
+        $pl->setCellValue('K10', 1500000000);
+        $pl->setCellValue('L10', 0);
+        $pl->setCellValue('M10', 5000000000);
+
+        $pl->setCellValue('A29', '4000-09-06');
+        $pl->setCellValue('E29', 'Pendapatan atas Claim Insentif');
+        $pl->setCellValue('L29', 100000000);
+        $pl->setCellValue('M29', 100000000);
+
+        $pl->setCellValue('A34', '5000');
+        $pl->setCellValue('C34', 'Distributor Buying Price (COGS)');
+        $pl->setCellValue('I34', 800000000);
+        $pl->setCellValue('J34', 2000000000);
+
+        $pl->setCellValue('A41', '6000-01-01-001');
+        $pl->setCellValue('E41', 'Biaya Gaji + Tunjangan Tetap');
+        $pl->setCellValue('L41', 100000000);
+
+        $pl->setCellValue('E84', 'HO Cost Prorate');
+        $pl->setCellValue('I84', 25000000);
+        $pl->setCellValue('J84', 35000000);
+        $pl->setCellValue('L84', -60000000);
+
+        $bs = $spreadsheet->createSheet();
+        $bs->setTitle('BS');
+        $bs->setCellValue('C1', 'PT. MEKAR JAYA SENTOSA MULTIKARYA');
+        $bs->setCellValue('C2', 'BALANCE SHEET');
+        $bs->getCell('C3')->setValue("='[1]BS Det.'!D3")->setCalculatedValue('Untuk Periode yang berakhir 31 October 2026');
+        $bs->setCellValue('C6', 'Kas Kecil');
+        $bs->setCellValue('D6', 900000000);
+        $bs->setCellValue('C8', 'Piutang Outlet');
+        $bs->setCellValue('D8', 1100000000);
+        $bs->setCellValue('H6', 'Hutang Dagang');
+        $bs->setCellValue('I6', 1500000000);
+        $bs->setCellValue('H10', 'Modal');
+        $bs->setCellValue('I10', 250100000);
+        $bs->setCellValue('H11', 'Laba ditahan + Adj');
+        $bs->setCellValue('I11', 249900000);
+
+        $tempPath = tempnam(sys_get_temp_dir(), 'mjsm_oct_').'.xlsx';
+        (new Xlsx($spreadsheet))->save($tempPath);
+
+        try {
+            $service = new ExcelIngestionService;
+            $detected = $service->detectFileType($tempPath);
+            $this->assertSame('mjsm_ccod', $detected['type']);
+
+            $preview = $service->previewFile($tempPath, 'abc', 'PL & BS Detail MJSM Oct 26.xlsx');
+            $this->assertTrue($preview['can_import']);
+            $this->assertSame(['2026-10-01'], $preview['summary']['periods']);
+            $this->assertEqualsWithDelta(5100000000.0, $preview['summary']['total_revenue_latest'], 0.01);
+
+            $uploaded = new UploadedFile(
+                $tempPath,
+                'PL & BS Detail MJSM Oct 26.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+
+            $response = $this->actingAs($user)->post(route('finance.sync.excel'), [
+                'type' => 'ferdinand_satu_pintu',
+                'file' => $uploaded,
+            ]);
+            $response->assertSessionHasNoErrors();
+            $response->assertSessionHas('success');
+
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'ABC_SMG',
+                'period' => '2026-10-01',
+                'account_code' => '4000-01-01',
+                'amount' => 1000000000,
+            ]);
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'ABC_HO',
+                'period' => '2026-10-01',
+                'account_code' => '4000-09-06',
+                'amount' => 100000000,
+            ]);
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'ccod',
+                'entity_code' => 'CCOD_PATI',
+                'period' => '2026-10-01',
+                'account_code' => '4000-01-01',
+                'amount' => 2500000000,
+            ]);
+            $this->assertDatabaseMissing('global_financial_records', [
+                'business_unit_code' => 'ccod',
+                'entity_code' => 'CCOD_HO',
+                'period' => '2026-10-01',
+            ]);
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'MJSM',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'account_code' => '1101',
+                'amount' => 900000000,
+            ]);
+            $this->assertDatabaseHas('global_ingestion_logs', [
+                'business_unit_code' => 'abc',
+                'filename' => 'PL & BS Detail MJSM Oct 26.xlsx',
+                'status' => 'success',
+            ]);
+            $this->assertDatabaseHas('global_ingestion_logs', [
+                'business_unit_code' => 'ccod',
+                'filename' => 'PL & BS Detail MJSM Oct 26.xlsx',
+                'status' => 'success',
+            ]);
+        } finally {
+            @unlink($tempPath);
+        }
+    }
 }
