@@ -863,10 +863,20 @@ class TempImportService
         $hasBiayaDetail = false;
         $hasBankBook = false;
         $hasKasKecil = false;
+        $hasTahap1 = false;
         $depreciationTotal = 0.0;
         $kasKecilClosing = 0.0;
         $extractBrutoByPeriod = [];
         $deferredCostReports = [];
+        $tahap1Meta = [
+            'depos' => [],
+            'purchase_dpp' => 0.0,
+            'purchase_ppn' => 0.0,
+            'retur_dpp' => 0.0,
+            'retur_ppn' => 0.0,
+            'stock_dpp' => 0.0,
+            'stock_incl_ppn' => 0.0,
+        ];
         $bankMeta = [
             'active_sheets' => 0,
             'beginning_bank_total' => 0.0,
@@ -885,240 +895,264 @@ class TempImportService
             'bg_prepaid_paid' => 0.0,
         ];
         $costWarnings = [];
+        $tempZipDirs = [];
 
-        foreach ($files as $file) {
-            $path = $file['path'];
-            $name = $file['name'];
-            $periodTotals = [];
-            $entitiesFound = [];
-            $entityCache = [];
-            $stats = ['sales_rows' => 0, 'return_rows' => 0, 'total_tax' => 0.0];
-            $colMap = null;
+        [$expandedFiles, $tempZipDirs] = $this->expandFmcgZipBundles($files);
 
-            $processExtractRow = function (array $row, bool $isSemicolon) use (
-                &$colMap,
-                &$periodTotals,
-                &$periodsFound,
-                &$entitiesFound,
-                &$entityCache,
-                &$stats,
-                &$datePeriodCache,
-                $targetPeriod,
-                $filterTargetPeriod,
-                $name
-            ): void {
-                if ($colMap === null) {
-                    return;
-                }
+        try {
+            foreach ($expandedFiles as $file) {
+                $path = $file['path'];
+                $name = $file['name'];
+                $periodTotals = [];
+                $entitiesFound = [];
+                $entityCache = [];
+                $stats = ['sales_rows' => 0, 'return_rows' => 0, 'total_tax' => 0.0];
+                $colMap = null;
 
-                if ($isSemicolon && strtoupper(trim((string) ($row[0] ?? ''))) === 'DISTID') {
-                    return;
-                }
+                $processExtractRow = function (array $row, bool $isSemicolon) use (
+                    &$colMap,
+                    &$periodTotals,
+                    &$periodsFound,
+                    &$entitiesFound,
+                    &$entityCache,
+                    &$stats,
+                    &$datePeriodCache,
+                    $targetPeriod,
+                    $filterTargetPeriod,
+                    $name
+                ): void {
+                    if ($colMap === null) {
+                        return;
+                    }
 
-                $cGsv = $colMap['gsv'];
-                if ($cGsv === null || ! array_key_exists($cGsv, $row)) {
-                    return;
-                }
+                    if ($isSemicolon && strtoupper(trim((string) ($row[0] ?? ''))) === 'DISTID') {
+                        return;
+                    }
 
-                $cDate = $colMap['date'];
-                $rowPeriod = $targetPeriod;
-                if ($cDate !== null && isset($row[$cDate]) && $row[$cDate] !== '') {
-                    $rawDt = is_scalar($row[$cDate]) ? trim((string) $row[$cDate]) : $row[$cDate];
-                    if (is_string($rawDt)) {
-                        if (! array_key_exists($rawDt, $datePeriodCache)) {
+                    $cGsv = $colMap['gsv'];
+                    if ($cGsv === null || ! array_key_exists($cGsv, $row)) {
+                        return;
+                    }
+
+                    $cDate = $colMap['date'];
+                    $rowPeriod = $targetPeriod;
+                    if ($cDate !== null && isset($row[$cDate]) && $row[$cDate] !== '') {
+                        $rawDt = is_scalar($row[$cDate]) ? trim((string) $row[$cDate]) : $row[$cDate];
+                        if (is_string($rawDt)) {
+                            if (! array_key_exists($rawDt, $datePeriodCache)) {
+                                $dt = $this->parseFlexibleDate($rawDt);
+                                $datePeriodCache[$rawDt] = $dt ? $dt->format('Y-m-01') : null;
+                            }
+                            if ($datePeriodCache[$rawDt] !== null) {
+                                $rowPeriod = $datePeriodCache[$rawDt];
+                            }
+                        } else {
                             $dt = $this->parseFlexibleDate($rawDt);
-                            $datePeriodCache[$rawDt] = $dt ? $dt->format('Y-m-01') : null;
+                            if ($dt) {
+                                $rowPeriod = $dt->format('Y-m-01');
+                            }
                         }
-                        if ($datePeriodCache[$rawDt] !== null) {
-                            $rowPeriod = $datePeriodCache[$rawDt];
-                        }
+                    }
+                    if ($filterTargetPeriod && $rowPeriod !== $targetPeriod) {
+                        return;
+                    }
+
+                    $cDistId = $colMap['dist_id'];
+                    $cDistName = $colMap['dist_name'];
+                    $rawDistId = $cDistId !== null ? trim((string) ($row[$cDistId] ?? '')) : '';
+                    $rawDistName = $cDistName !== null ? trim((string) ($row[$cDistName] ?? '')) : '';
+                    $cacheKey = "{$rawDistId}|{$rawDistName}";
+                    if (! isset($entityCache[$cacheKey])) {
+                        $entityCache[$cacheKey] = $this->resolveFmcgExtractEntityCode($rawDistId, $rawDistName, $name);
+                    }
+                    $rowEntity = $entityCache[$cacheKey];
+
+                    $cBilling = $colMap['billing'];
+                    $cDisc = $colMap['disc'];
+                    $cTax = $colMap['tax'];
+
+                    $billing = strtoupper(trim((string) ($row[$cBilling] ?? '')));
+                    $gsv = $this->cleanNumeric($row[$cGsv] ?? 0);
+                    $disc = $cDisc !== null ? $this->cleanNumeric($row[$cDisc] ?? 0) : 0.0;
+                    $tax = $cTax !== null ? $this->cleanNumeric($row[$cTax] ?? 0) : 0.0;
+
+                    $periodsFound[$rowPeriod] = true;
+                    $entitiesFound[$rowEntity] = true;
+                    if (! isset($periodTotals[$rowEntity][$rowPeriod])) {
+                        $periodTotals[$rowEntity][$rowPeriod] = ['sales' => 0.0, 'return' => 0.0, 'disc' => 0.0, 'tax' => 0.0];
+                    }
+
+                    $isReturn = str_contains($billing, 'RETURN');
+                    if ($isReturn) {
+                        $stats['return_rows']++;
+                        $periodTotals[$rowEntity][$rowPeriod]['return'] += ($gsv < 0 ? $gsv : -$gsv);
                     } else {
-                        $dt = $this->parseFlexibleDate($rawDt);
-                        if ($dt) {
-                            $rowPeriod = $dt->format('Y-m-01');
+                        $stats['sales_rows']++;
+                        $periodTotals[$rowEntity][$rowPeriod]['sales'] += $gsv;
+                    }
+
+                    if (abs($disc) >= 0.01) {
+                        $periodTotals[$rowEntity][$rowPeriod]['disc'] += ($isReturn ? abs($disc) : -abs($disc));
+                    }
+
+                    $periodTotals[$rowEntity][$rowPeriod]['tax'] += $tax;
+                    $stats['total_tax'] += $tax;
+                };
+
+                $resolveColMap = function (array $headers) use ($name): array {
+                    $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
+                    $headerJoined = implode('|', $upperHeaders);
+
+                    if (! str_contains($headerJoined, 'INVNUMBER') || ! str_contains($headerJoined, 'GSV')) {
+                        throw new \InvalidArgumentException("File '{$name}' bukan format Data Extract / UID Extract Unilever (kolom INVNumber / GSV tidak ditemukan).");
+                    }
+
+                    $colIdx = array_flip($upperHeaders);
+
+                    return [
+                        'dist_id' => $colIdx['DISTID'] ?? null,
+                        'dist_name' => $colIdx['DISTNAME'] ?? null,
+                        'billing' => $colIdx['BILLING TYPE'] ?? null,
+                        'date' => $colIdx['INVDATE'] ?? null,
+                        'gsv' => $colIdx['GSV'] ?? null,
+                        'disc' => $colIdx['DISCOUNT'] ?? null,
+                        'tax' => $colIdx['TAX'] ?? null,
+                    ];
+                };
+
+                if ($this->isZipXlsx($path)) {
+                    $sheetNames = $this->listXlsxSheetNames($path);
+                    if ($this->isFmcgTahap1SheetSet($sheetNames)) {
+                        $this->parseFmcgTahap1Workbook($path, $name, $targetPeriod, $periodsFound, $filesSummary, $tahap1Meta);
+                        $hasTahap1 = true;
+
+                        continue;
+                    }
+                    if ($this->isFmcgTahap2OrPromoSheetSet($sheetNames, $name)) {
+                        $filesSummary[] = "{$name}: dilewati otomatis (dokumen klaim/promosi Tahap 2).";
+
+                        continue;
+                    }
+                }
+
+                // Jalur cepat tanpa menulis file XML sementara ke disk untuk UID Extract inlineStr bertitik-koma
+                $usedFastInline = $this->tryStreamSemicolonInlineXlsx(
+                    $path,
+                    function (array $headerCols) use (&$colMap, $resolveColMap): void {
+                        $colMap = $resolveColMap($headerCols);
+                    },
+                    function (array $dataCols) use ($processExtractRow): void {
+                        $processExtractRow($dataCols, true);
+                    }
+                );
+
+                if (! $usedFastInline) {
+                    $headers = $this->readFirstRowHeaders($path);
+                    $firstHeader = strtoupper(trim((string) ($headers[0] ?? '')));
+                    $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
+                    $headerJoined = implode('|', $upperHeaders);
+                    $upperFilename = strtoupper($name);
+
+                    if (str_contains($firstHeader, 'LAPORAN BIAYA')) {
+                        $deferredCostReports[] = ['path' => $path, 'name' => $name];
+
+                        continue;
+                    }
+
+                    if (
+                        str_contains($upperFilename, 'KAS KECIL')
+                        || (! str_contains($headerJoined, 'INVNUMBER') && $this->looksLikeFmcgKasKecilFile($path))
+                    ) {
+                        $kkBalance = $this->parseFmcgKasKecilWorkbook($path, $name, $filesSummary);
+                        $kasKecilClosing += $kkBalance;
+                        $hasKasKecil = true;
+                        $periodsFound[$targetPeriod] = true;
+
+                        continue;
+                    }
+
+                    if (
+                        str_contains($upperFilename, 'BANK BOOK')
+                        || (! str_contains($headerJoined, 'INVNUMBER') && $this->looksLikeFmcgBankBookFile($path))
+                    ) {
+                        $this->parseFmcgBankBookWorkbook($path, $name, $targetPeriod, $aggregated, $periodsFound, $filesSummary, $bankMeta);
+                        $hasBankBook = true;
+
+                        continue;
+                    }
+
+                    if (
+                        str_contains($upperFilename, 'BIAYA MJP')
+                        || ($firstHeader === 'DESCRIPTION' && ! str_contains($headerJoined, 'INVNUMBER'))
+                    ) {
+                        $detailResult = $this->parseFmcgBiayaDetailWorkbook(
+                            $path,
+                            $name,
+                            $targetPeriod,
+                            $filterTargetPeriod,
+                            $aggregated,
+                            $periodsFound,
+                            $filesSummary,
+                            $depreciationTotal
+                        );
+                        if ($detailResult['parsed']) {
+                            $hasBiayaDetail = true;
+                            $hasCostFiles = true;
                         }
-                    }
-                }
-                if ($filterTargetPeriod && $rowPeriod !== $targetPeriod) {
-                    return;
-                }
+                        if ($detailResult['warning'] !== null) {
+                            $costWarnings[] = $detailResult['warning'];
+                        }
 
-                $cDistId = $colMap['dist_id'];
-                $cDistName = $colMap['dist_name'];
-                $rawDistId = $cDistId !== null ? trim((string) ($row[$cDistId] ?? '')) : '';
-                $rawDistName = $cDistName !== null ? trim((string) ($row[$cDistName] ?? '')) : '';
-                $cacheKey = "{$rawDistId}|{$rawDistName}";
-                if (! isset($entityCache[$cacheKey])) {
-                    $entityCache[$cacheKey] = $this->resolveFmcgExtractEntityCode($rawDistId, $rawDistName, $name);
-                }
-                $rowEntity = $entityCache[$cacheKey];
-
-                $cBilling = $colMap['billing'];
-                $cDisc = $colMap['disc'];
-                $cTax = $colMap['tax'];
-
-                $billing = strtoupper(trim((string) ($row[$cBilling] ?? '')));
-                $gsv = $this->cleanNumeric($row[$cGsv] ?? 0);
-                $disc = $cDisc !== null ? $this->cleanNumeric($row[$cDisc] ?? 0) : 0.0;
-                $tax = $cTax !== null ? $this->cleanNumeric($row[$cTax] ?? 0) : 0.0;
-
-                $periodsFound[$rowPeriod] = true;
-                $entitiesFound[$rowEntity] = true;
-                if (! isset($periodTotals[$rowEntity][$rowPeriod])) {
-                    $periodTotals[$rowEntity][$rowPeriod] = ['sales' => 0.0, 'return' => 0.0, 'disc' => 0.0, 'tax' => 0.0];
-                }
-
-                $isReturn = str_contains($billing, 'RETURN');
-                if ($isReturn) {
-                    $stats['return_rows']++;
-                    $periodTotals[$rowEntity][$rowPeriod]['return'] += ($gsv < 0 ? $gsv : -$gsv);
-                } else {
-                    $stats['sales_rows']++;
-                    $periodTotals[$rowEntity][$rowPeriod]['sales'] += $gsv;
-                }
-
-                if (abs($disc) >= 0.01) {
-                    $periodTotals[$rowEntity][$rowPeriod]['disc'] += ($isReturn ? abs($disc) : -abs($disc));
-                }
-
-                $periodTotals[$rowEntity][$rowPeriod]['tax'] += $tax;
-                $stats['total_tax'] += $tax;
-            };
-
-            $resolveColMap = function (array $headers) use ($name): array {
-                $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
-                $headerJoined = implode('|', $upperHeaders);
-
-                if (! str_contains($headerJoined, 'INVNUMBER') || ! str_contains($headerJoined, 'GSV')) {
-                    throw new \InvalidArgumentException("File '{$name}' bukan format Data Extract / UID Extract Unilever (kolom INVNumber / GSV tidak ditemukan).");
-                }
-
-                $colIdx = array_flip($upperHeaders);
-
-                return [
-                    'dist_id' => $colIdx['DISTID'] ?? null,
-                    'dist_name' => $colIdx['DISTNAME'] ?? null,
-                    'billing' => $colIdx['BILLING TYPE'] ?? null,
-                    'date' => $colIdx['INVDATE'] ?? null,
-                    'gsv' => $colIdx['GSV'] ?? null,
-                    'disc' => $colIdx['DISCOUNT'] ?? null,
-                    'tax' => $colIdx['TAX'] ?? null,
-                ];
-            };
-
-            // Jalur cepat tanpa menulis file XML sementara ke disk untuk UID Extract inlineStr bertitik-koma
-            $usedFastInline = $this->tryStreamSemicolonInlineXlsx(
-                $path,
-                function (array $headerCols) use (&$colMap, $resolveColMap): void {
-                    $colMap = $resolveColMap($headerCols);
-                },
-                function (array $dataCols) use ($processExtractRow): void {
-                    $processExtractRow($dataCols, true);
-                }
-            );
-
-            if (! $usedFastInline) {
-                $headers = $this->readFirstRowHeaders($path);
-                $firstHeader = strtoupper(trim((string) ($headers[0] ?? '')));
-                $upperHeaders = array_map(fn (string $h): string => strtoupper(trim($h)), $headers);
-                $headerJoined = implode('|', $upperHeaders);
-                $upperFilename = strtoupper($name);
-
-                if (str_contains($firstHeader, 'LAPORAN BIAYA')) {
-                    $deferredCostReports[] = ['path' => $path, 'name' => $name];
-
-                    continue;
-                }
-
-                if (
-                    str_contains($upperFilename, 'KAS KECIL')
-                    || (! str_contains($headerJoined, 'INVNUMBER') && $this->looksLikeFmcgKasKecilFile($path))
-                ) {
-                    $kkBalance = $this->parseFmcgKasKecilWorkbook($path, $name, $filesSummary);
-                    $kasKecilClosing += $kkBalance;
-                    $hasKasKecil = true;
-                    $periodsFound[$targetPeriod] = true;
-
-                    continue;
-                }
-
-                if (
-                    str_contains($upperFilename, 'BANK BOOK')
-                    || (! str_contains($headerJoined, 'INVNUMBER') && $this->looksLikeFmcgBankBookFile($path))
-                ) {
-                    $this->parseFmcgBankBookWorkbook($path, $name, $targetPeriod, $aggregated, $periodsFound, $filesSummary, $bankMeta);
-                    $hasBankBook = true;
-
-                    continue;
-                }
-
-                if (
-                    str_contains($upperFilename, 'BIAYA MJP')
-                    || ($firstHeader === 'DESCRIPTION' && ! str_contains($headerJoined, 'INVNUMBER'))
-                ) {
-                    $detailResult = $this->parseFmcgBiayaDetailWorkbook(
-                        $path,
-                        $name,
-                        $targetPeriod,
-                        $filterTargetPeriod,
-                        $aggregated,
-                        $periodsFound,
-                        $filesSummary,
-                        $depreciationTotal
-                    );
-                    if ($detailResult['parsed']) {
-                        $hasBiayaDetail = true;
-                        $hasCostFiles = true;
-                    }
-                    if ($detailResult['warning'] !== null) {
-                        $costWarnings[] = $detailResult['warning'];
+                        continue;
                     }
 
-                    continue;
-                }
-
-                $isSemicolon = count($headers) === 1 && str_contains($headers[0], ';');
-                if ($isSemicolon) {
-                    $headers = array_map('trim', explode(';', $headers[0]));
-                }
-                $colMap = $resolveColMap($headers);
-
-                $this->iterateFileRows($path, function (array $row) use ($isSemicolon, $processExtractRow): void {
+                    $isSemicolon = count($headers) === 1 && str_contains($headers[0], ';');
                     if ($isSemicolon) {
-                        $line = trim((string) ($row[0] ?? ''));
-                        if ($line === '') {
-                            return;
+                        $headers = array_map('trim', explode(';', $headers[0]));
+                    }
+                    $colMap = $resolveColMap($headers);
+
+                    $this->iterateFileRows($path, function (array $row) use ($isSemicolon, $processExtractRow): void {
+                        if ($isSemicolon) {
+                            $line = trim((string) ($row[0] ?? ''));
+                            if ($line === '') {
+                                return;
+                            }
+                            $row = explode(';', $line);
                         }
-                        $row = explode(';', $line);
-                    }
-                    $processExtractRow($row, $isSemicolon);
-                });
-            }
-
-            $hasExtractFiles = true;
-
-            foreach ($periodTotals as $rowEntity => $entityPeriods) {
-                foreach ($entityPeriods as $rowPeriod => $totals) {
-                    if (abs($totals['sales']) >= 0.01) {
-                        $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan Unilever (GSV Sementara)', $totals['sales'], "Data Extract: {$name}");
-                    }
-                    if (abs($totals['return']) >= 0.01) {
-                        $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-002', 'Retur Penjualan Unilever (Sementara)', $totals['return'], "Data Extract: {$name}");
-                    }
-                    if (abs($totals['disc']) >= 0.01) {
-                        $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-003', 'Potongan Penjualan Unilever (Sementara)', $totals['disc'], "Data Extract: {$name}");
-                    }
-                    if (! isset($extractBrutoByPeriod[$rowPeriod])) {
-                        $extractBrutoByPeriod[$rowPeriod] = ['net_sales' => 0.0, 'tax' => 0.0];
-                    }
-                    $extractBrutoByPeriod[$rowPeriod]['net_sales'] += ($totals['sales'] + $totals['return'] + $totals['disc']);
-                    $extractBrutoByPeriod[$rowPeriod]['tax'] += $totals['tax'];
+                        $processExtractRow($row, $isSemicolon);
+                    });
                 }
-            }
 
-            $entityListLabel = ! empty($entitiesFound) ? implode(', ', array_keys($entitiesFound)) : 'MJP';
-            $totalTaxAll += $stats['total_tax'];
-            $filesSummary[] = "{$name}: {$stats['sales_rows']} baris penjualan normal, {$stats['return_rows']} baris retur (Entitas {$entityListLabel}).";
+                $hasExtractFiles = true;
+
+                foreach ($periodTotals as $rowEntity => $entityPeriods) {
+                    foreach ($entityPeriods as $rowPeriod => $totals) {
+                        if (abs($totals['sales']) >= 0.01) {
+                            $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-001', 'Penjualan Unilever (GSV Sementara)', $totals['sales'], "Data Extract: {$name}");
+                        }
+                        if (abs($totals['return']) >= 0.01) {
+                            $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-002', 'Retur Penjualan Unilever (Sementara)', $totals['return'], "Data Extract: {$name}");
+                        }
+                        if (abs($totals['disc']) >= 0.01) {
+                            $this->addAggregated($aggregated, 'fmcg', $rowEntity, $rowPeriod, 'pnl', 'revenue', '4000-01-003', 'Potongan Penjualan Unilever (Sementara)', $totals['disc'], "Data Extract: {$name}");
+                        }
+                        if (! isset($extractBrutoByPeriod[$rowPeriod])) {
+                            $extractBrutoByPeriod[$rowPeriod] = ['net_sales' => 0.0, 'tax' => 0.0];
+                        }
+                        $extractBrutoByPeriod[$rowPeriod]['net_sales'] += ($totals['sales'] + $totals['return'] + $totals['disc']);
+                        $extractBrutoByPeriod[$rowPeriod]['tax'] += $totals['tax'];
+                    }
+                }
+
+                $entityListLabel = ! empty($entitiesFound) ? implode(', ', array_keys($entitiesFound)) : 'MJP';
+                $totalTaxAll += $stats['total_tax'];
+                $filesSummary[] = "{$name}: {$stats['sales_rows']} baris penjualan normal, {$stats['return_rows']} baris retur (Entitas {$entityListLabel}).";
+            }
+        } finally {
+            foreach ($tempZipDirs as $tmpDir) {
+                $this->deleteDirectory($tmpDir);
+            }
         }
 
         if (! empty($deferredCostReports)) {
@@ -1148,9 +1182,49 @@ class TempImportService
 
         $info = [];
         $warnings = $costWarnings;
+        $bsPeriod = ! empty($periodsFound) ? array_key_first($periodsFound) : $targetPeriod;
 
-        if ($hasBankBook || $hasKasKecil || $hasBiayaDetail) {
-            $bsPeriod = ! empty($periodsFound) ? array_key_first($periodsFound) : $targetPeriod;
+        if ($hasTahap1) {
+            $cfCheck = $this->loadCarryForwardBalanceSheetRows('fmcg', $bsPeriod, 'Cek Saldo Persediaan Awal');
+            $octStockAwal = 0.0;
+            if ($cfCheck['used_carry_forward']) {
+                foreach ($cfCheck['rows'] as $cfRow) {
+                    if (strtoupper(trim((string) ($cfRow['account_code'] ?? ''))) === 'C.1') {
+                        $octStockAwal = (float) ($cfRow['amount'] ?? 0.0);
+
+                        break;
+                    }
+                }
+            }
+
+            $netPurchaseDpp = round($tahap1Meta['purchase_dpp'] - $tahap1Meta['retur_dpp'], 2);
+            if ($cfCheck['used_carry_forward'] && $octStockAwal > 0.01 && $tahap1Meta['stock_incl_ppn'] > 0.01) {
+                $cogsAmount = round($octStockAwal + $netPurchaseDpp - $tahap1Meta['stock_incl_ppn'], 2);
+                $cogsNote = 'Persediaan Awal Okt (C.1) + Pembelian Netto Tahap 1 - Persediaan Akhir Tahap 1';
+            } else {
+                $cogsAmount = round($netPurchaseDpp, 2);
+                $cogsNote = 'Pembelian Netto Tahap 1 (Saldo Persediaan Awal Okt belum tersedia di DB)';
+                $warnings[] = 'Saldo Persediaan Awal Oktober belum tersedia di DB, sehingga HPP dihitung dari Pembelian Netto Tahap 1.';
+            }
+
+            if (abs($cogsAmount) >= 0.01) {
+                $depoCnt = count($tahap1Meta['depos']);
+                $this->addAggregated(
+                    $aggregated,
+                    'fmcg',
+                    'MJP',
+                    $bsPeriod,
+                    'pnl',
+                    'cogs',
+                    '5000-001',
+                    'Harga Pokok Penjualan Unilever (Sementara)',
+                    $cogsAmount,
+                    "{$cogsNote} ({$depoCnt} depo)"
+                );
+            }
+        }
+
+        if ($hasBankBook || $hasKasKecil || $hasBiayaDetail || $hasTahap1) {
             $this->appendFmcgTempBalanceSheet(
                 $aggregated,
                 $bsPeriod,
@@ -1159,10 +1233,12 @@ class TempImportService
                     'has_bank_book' => $hasBankBook,
                     'has_kas_kecil' => $hasKasKecil,
                     'has_biaya_detail' => $hasBiayaDetail,
+                    'has_tahap1' => $hasTahap1,
                     'depreciation_total' => $depreciationTotal,
                     'kas_kecil_closing' => $kasKecilClosing,
                     'extract_bruto' => $extractBrutoByPeriod[$bsPeriod] ?? ['net_sales' => 0.0, 'tax' => 0.0],
                     'bank' => $bankMeta,
+                    'tahap1' => $tahap1Meta,
                 ],
                 $warnings
             );
@@ -1174,6 +1250,10 @@ class TempImportService
 
         if ($hasExtractFiles) {
             $info[] = 'Omset dihitung dari GSV & Discount (sebelum Tax) dan otomatis dipetakan ke masing-masing kode depo (BMG, RDK, PKL, PML_GT, PWT, PWJ, WLR, KBM). Total PPN pada gabungan file ini sebesar Rp '.number_format($totalTaxAll, 0, ',', '.').' tidak masuk ke P&L.';
+        }
+        if ($hasTahap1) {
+            $depoLabel = implode(', ', array_keys($tahap1Meta['depos']));
+            $info[] = 'Data Master Tahap 1 ('.$depoLabel.'): Pembelian Netto Rp '.number_format($tahap1Meta['purchase_dpp'] - $tahap1Meta['retur_dpp'], 0, ',', '.').' (+PPN Masukan Rp '.number_format($tahap1Meta['purchase_ppn'] - $tahap1Meta['retur_ppn'], 0, ',', '.').') & Stok Akhir Rp '.number_format($tahap1Meta['stock_incl_ppn'], 0, ',', '.').' dipakai untuk HPP, Persediaan C.1, & Hutang Dagang E.';
         }
         if ($hasBiayaDetail) {
             $info[] = 'Biaya Operasional & Depresiasi per COA dibaca dari workbook BIAYA MJP per depo (termasuk penyusutan aset Rp '.number_format($depreciationTotal, 0, ',', '.').').';
@@ -1188,10 +1268,10 @@ class TempImportService
         }
 
         if ($hasExtractFiles && ! $hasCostFiles) {
-            $warnings[] = 'Data Extract / UID Extract hanya berisi Omset (Pendapatan Usaha). HPP/Pembelian (5000-001) dan Biaya Operasional (6000-...) belum tersedia pada file ini.';
-        } elseif ($hasExtractFiles && $hasCostFiles) {
-            $warnings[] = 'HPP/Pembelian (5000-001) & Persediaan Akhir Unilever belum tersedia (menunggu Closing DO Pembelian/Stok di Accurate).';
-        } elseif ($hasCostFiles && ! $hasBankBook) {
+            $warnings[] = 'Data Extract / UID Extract hanya berisi Omset (Pendapatan Usaha). Biaya Operasional (6000-...) belum tersedia pada file ini.';
+        } elseif ($hasExtractFiles && $hasCostFiles && ! $hasTahap1) {
+            $warnings[] = 'HPP/Pembelian (5000-001) & Persediaan Akhir Unilever belum tersedia (tambahkan file Tahap 1 Master Data atau tunggu Closing Accurate).';
+        } elseif ($hasCostFiles && ! $hasBankBook && ! $hasTahap1) {
             $warnings[] = 'File yang diunggah hanya berisi Biaya Operasional per depo (tanpa mengubah atau menghapus Omset UID Extract MJP yang sudah tersimpan).';
         }
 
@@ -1390,7 +1470,7 @@ class TempImportService
         if (str_contains($upperText, 'RANDUDONGKAL') || str_contains($upperText, 'RDK')) {
             return 'RDK';
         }
-        if (str_contains($upperText, 'BANYUMAS') || str_contains($upperText, 'BMG')) {
+        if (str_contains($upperText, 'BANYUMAS') || str_contains($upperText, 'BMG') || str_contains($upperText, 'BMS')) {
             return 'BMG';
         }
         if (str_contains($upperText, 'PURWOKERTO') || str_contains($upperText, 'PWT')) {
@@ -2017,6 +2097,528 @@ class TempImportService
     }
 
     /**
+     * Ekstrak berkas .zip unggahan Unilever agar isi .xlsx/.csv dapat diproses dalam satu batch.
+     *
+     * @param  array<int, array{path: string, name: string}>  $files
+     * @return array{0: array<int, array{path: string, name: string}>, 1: array<int, string>}
+     */
+    protected function expandFmcgZipBundles(array $files): array
+    {
+        $expanded = [];
+        $tempDirs = [];
+
+        foreach ($files as $file) {
+            $path = $file['path'];
+            $name = $file['name'];
+            if (! str_ends_with(strtolower($name), '.zip')) {
+                $expanded[] = $file;
+
+                continue;
+            }
+
+            $zip = new ZipArchive;
+            if ($zip->open($path) !== true) {
+                $expanded[] = $file;
+
+                continue;
+            }
+
+            $tmpDir = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('fmcg_zip_', true);
+            @mkdir($tmpDir, 0777, true);
+            $tempDirs[] = $tmpDir;
+
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $entryName = (string) $zip->getNameIndex($i);
+                if (str_ends_with($entryName, '/') || str_contains($entryName, '__MACOSX')) {
+                    continue;
+                }
+                $base = basename($entryName);
+                $lowerBase = strtolower($base);
+                if (! (str_ends_with($lowerBase, '.xlsx') || str_ends_with($lowerBase, '.xls') || str_ends_with($lowerBase, '.csv'))) {
+                    continue;
+                }
+                $stream = $zip->getStream($entryName);
+                if ($stream === false) {
+                    continue;
+                }
+                $dest = $tmpDir.DIRECTORY_SEPARATOR.uniqid('e_').'_'.preg_replace('/[^A-Za-z0-9._\-\' ]/', '_', $base);
+                $out = fopen($dest, 'wb');
+                if ($out !== false) {
+                    stream_copy_to_stream($stream, $out);
+                    fclose($out);
+                    $expanded[] = ['path' => $dest, 'name' => $base];
+                }
+                fclose($stream);
+            }
+            $zip->close();
+        }
+
+        return [$expanded, $tempDirs];
+    }
+
+    /**
+     * Hapus direktori sementara hasil ekstraksi ZIP beserta seluruh isinya.
+     */
+    protected function deleteDirectory(string $dir): void
+    {
+        if (! is_dir($dir)) {
+            return;
+        }
+        $items = @scandir($dir);
+        if (is_array($items)) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $full = $dir.DIRECTORY_SEPARATOR.$item;
+                if (is_dir($full)) {
+                    $this->deleteDirectory($full);
+                } else {
+                    @unlink($full);
+                }
+            }
+        }
+        @rmdir($dir);
+    }
+
+    /**
+     * Baca daftar nama worksheet pada file XLSX secara super-ringan tanpa membongkar sharedStrings.
+     *
+     * @return array<int, string>
+     */
+    protected function listXlsxSheetNames(string $path): array
+    {
+        $zip = new ZipArchive;
+        if ($zip->open($path) !== true) {
+            return [];
+        }
+        $wbXml = $zip->getFromName('xl/workbook.xml');
+        $zip->close();
+        if ($wbXml === false) {
+            return [];
+        }
+        $wb = @simplexml_load_string($wbXml);
+        if ($wb === false || ! isset($wb->sheets->sheet)) {
+            return [];
+        }
+
+        $names = [];
+        foreach ($wb->sheets->sheet as $sheetNode) {
+            $names[] = (string) $sheetNode['name'];
+        }
+
+        return $names;
+    }
+
+    /**
+     * Cek apakah daftar sheet cocok dengan workbook Master Data Depo Tahap 1 Unilever.
+     *
+     * @param  array<int, string>  $sheetNames
+     */
+    protected function isFmcgTahap1SheetSet(array $sheetNames): bool
+    {
+        $hasPurchase = false;
+        $hasStock = false;
+        foreach ($sheetNames as $name) {
+            if (preg_match('/^(PURCHASE\s*DETAIL|PRIMARY)$/i', trim($name))) {
+                $hasPurchase = true;
+            }
+            if (preg_match('/^(STOCK\s*AKHIR.*|STOK\s*AKHIR.*|STOK\s*AHIR.*|STOCK\s*GUDANG|DISTRIBUTOR\s*STOCK\s*REPORT|SG)$/i', trim($name))) {
+                $hasStock = true;
+            }
+        }
+
+        return $hasPurchase && $hasStock;
+    }
+
+    /**
+     * Cek apakah file adalah workbook Klaim/Promosi Tahap 2 Unilever yang bukan sumber P&L sementara.
+     *
+     * @param  array<int, string>  $sheetNames
+     */
+    protected function isFmcgTahap2OrPromoSheetSet(array $sheetNames, string $filename): bool
+    {
+        $upperFile = strtoupper($filename);
+        if (str_contains($upperFile, 'TAHAP 2') || str_contains($upperFile, 'PROMOTION') || str_contains($upperFile, 'MONITORING CLAIM') || str_contains($upperFile, 'CLOSSING ACCOUNTING')) {
+            return true;
+        }
+        foreach ($sheetNames as $name) {
+            $u = strtoupper(trim($name));
+            if (str_contains($u, 'EVOUCHER') || str_contains($u, 'EMERCHANDIS') || str_contains($u, 'PROMOTION REPORT') || str_contains($u, 'UTILIZATION REPORT')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Baca sheet terpilih dari file XLSX besar via XMLReader & hanya resolve sharedStrings yang dipakai
+     * sehingga workbook raksasa seperti Weleri (>200 MB sharedStrings.xml) tetap ringan di RAM.
+     *
+     * @param  callable(string): bool  $sheetPredicate
+     * @return array<string, array<int, array<int, string>>>
+     */
+    protected function readXlsxSheetsSelectedViaXml(string $path, callable $sheetPredicate): array
+    {
+        $zip = new ZipArchive;
+        if ($zip->open($path) !== true) {
+            return [];
+        }
+
+        $wbXml = $zip->getFromName('xl/workbook.xml');
+        $relsXml = $zip->getFromName('xl/_rels/workbook.xml.rels');
+        if ($wbXml === false || $relsXml === false) {
+            $zip->close();
+
+            return [];
+        }
+
+        $relMap = [];
+        $rels = @simplexml_load_string($relsXml);
+        if ($rels !== false) {
+            foreach ($rels->Relationship as $rel) {
+                $relMap[(string) $rel['Id']] = ltrim((string) $rel['Target'], '/');
+            }
+        }
+
+        $targets = [];
+        $wb = @simplexml_load_string($wbXml);
+        if ($wb !== false && isset($wb->sheets->sheet)) {
+            $rNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+            foreach ($wb->sheets->sheet as $sheetNode) {
+                $sheetName = (string) $sheetNode['name'];
+                if (! $sheetPredicate($sheetName)) {
+                    continue;
+                }
+                $rId = (string) $sheetNode->attributes($rNs)['id'];
+                $target = $relMap[$rId] ?? '';
+                if ($target !== '' && ! str_starts_with($target, 'xl/')) {
+                    $target = 'xl/'.$target;
+                }
+                if ($target !== '') {
+                    $targets[$sheetName] = $target;
+                }
+            }
+        }
+
+        if (empty($targets)) {
+            $zip->close();
+
+            return [];
+        }
+
+        $usedIds = [];
+        $rawSheets = [];
+        $colCache = [];
+
+        foreach ($targets as $sheetName => $entry) {
+            $stream = $zip->getStream($entry);
+            if ($stream === false) {
+                continue;
+            }
+            $tmpXml = tempnam(sys_get_temp_dir(), 'xws_');
+            $out = fopen($tmpXml, 'wb');
+            stream_copy_to_stream($stream, $out);
+            fclose($out);
+            fclose($stream);
+
+            $rows = [];
+            try {
+                $reader = new XMLReader;
+                $reader->open($tmpXml);
+                $rowIdx = 0;
+                $curRow = [];
+                $colIdx = 0;
+                $cellType = '';
+                $inVal = false;
+                $buf = '';
+
+                while ($reader->read()) {
+                    if ($reader->nodeType === XMLReader::ELEMENT) {
+                        $ln = $reader->localName;
+                        if ($ln === 'row') {
+                            $rowIdx = (int) $reader->getAttribute('r');
+                            $curRow = [];
+                        } elseif ($ln === 'c') {
+                            $ref = (string) $reader->getAttribute('r');
+                            $cellType = (string) $reader->getAttribute('t');
+                            $colIdx = $this->cellRefToColIndex($ref, $colCache);
+                            $buf = '';
+                        } elseif ($ln === 'v' || ($cellType === 'inlineStr' && $ln === 't')) {
+                            $inVal = true;
+                            $buf = '';
+                        }
+                    } elseif (($reader->nodeType === XMLReader::TEXT || $reader->nodeType === XMLReader::CDATA) && $inVal) {
+                        $buf .= $reader->value;
+                    } elseif ($reader->nodeType === XMLReader::END_ELEMENT) {
+                        $ln = $reader->localName;
+                        if ($ln === 'v' || ($cellType === 'inlineStr' && $ln === 't')) {
+                            $inVal = false;
+                            if ($cellType === 's') {
+                                $sid = (int) $buf;
+                                $usedIds[$sid] = true;
+                                $curRow[$colIdx] = "__SID:{$sid}";
+                            } else {
+                                $curRow[$colIdx] = $buf;
+                            }
+                        } elseif ($ln === 'row' && ! empty($curRow)) {
+                            $rows[$rowIdx] = $curRow;
+                        }
+                    }
+                }
+                $reader->close();
+            } finally {
+                @unlink($tmpXml);
+            }
+
+            $rawSheets[$sheetName] = $rows;
+        }
+
+        $sst = [];
+        if (! empty($usedIds)) {
+            $stream = $zip->getStream('xl/sharedStrings.xml');
+            if ($stream !== false) {
+                $tmpSst = tempnam(sys_get_temp_dir(), 'xsst_');
+                $out = fopen($tmpSst, 'wb');
+                stream_copy_to_stream($stream, $out);
+                fclose($out);
+                fclose($stream);
+
+                try {
+                    $reader = new XMLReader;
+                    $reader->open($tmpSst);
+                    $sid = -1;
+                    $inSi = false;
+                    $inT = false;
+                    $buf = '';
+
+                    while ($reader->read()) {
+                        if ($reader->nodeType === XMLReader::ELEMENT) {
+                            if ($reader->localName === 'si') {
+                                $sid++;
+                                $inSi = true;
+                                $buf = '';
+                            } elseif ($inSi && $reader->localName === 't' && isset($usedIds[$sid])) {
+                                $inT = true;
+                            }
+                        } elseif (($reader->nodeType === XMLReader::TEXT || $reader->nodeType === XMLReader::CDATA) && $inSi && $inT) {
+                            $buf .= $reader->value;
+                        } elseif ($reader->nodeType === XMLReader::END_ELEMENT) {
+                            if ($reader->localName === 't') {
+                                $inT = false;
+                            } elseif ($reader->localName === 'si' && $inSi) {
+                                $inSi = false;
+                                if (isset($usedIds[$sid])) {
+                                    $sst[$sid] = $buf;
+                                }
+                            }
+                        }
+                    }
+                    $reader->close();
+                } finally {
+                    @unlink($tmpSst);
+                }
+            }
+        }
+
+        $zip->close();
+
+        foreach ($rawSheets as $sheetName => $rows) {
+            foreach ($rows as $rn => $row) {
+                foreach ($row as $ci => $val) {
+                    if (is_string($val) && str_starts_with($val, '__SID:')) {
+                        $sid = (int) substr($val, 6);
+                        $rawSheets[$sheetName][$rn][$ci] = $sst[$sid] ?? '';
+                    }
+                }
+            }
+        }
+
+        return $rawSheets;
+    }
+
+    /**
+     * Parsing file Accounting Data Request Tahap 1 Unilever per depo:
+     * mengambil Pembelian DPP + PPN Masukan (PURCHASE DETAIL/PRIMARY), Retur ULI, & Stok Akhir (Nilai.RP.Beli).
+     *
+     * @param  array<string, bool>  $periodsFound
+     * @param  array<int, string>  $filesSummary
+     * @param  array<string, mixed>  $tahap1Meta
+     */
+    protected function parseFmcgTahap1Workbook(
+        string $path,
+        string $name,
+        string $targetPeriod,
+        array &$periodsFound,
+        array &$filesSummary,
+        array &$tahap1Meta
+    ): void {
+        $sheets = $this->readXlsxSheetsSelectedViaXml($path, function (string $sheetName): bool {
+            $t = trim($sheetName);
+
+            return (bool) (
+                preg_match('/^(PURCHASE\s*DETAIL|PRIMARY)$/i', $t)
+                || preg_match('/^RETUR\s*(KE|TO)?\s*ULI$/i', $t)
+                || preg_match('/^(STOCK\s*AKHIR.*|STOK\s*AKHIR.*|STOK\s*AHIR.*|STOCK\s*GUDANG|DISTRIBUTOR\s*STOCK\s*REPORT|SG)$/i', $t)
+            );
+        });
+
+        $entityCode = $this->resolveFmcgCostEntityCode(strtoupper($name)) ?? 'MJP';
+        $tahap1Meta['depos'][$entityCode] = true;
+        $periodsFound[$targetPeriod] = true;
+
+        $depoPurchaseDpp = 0.0;
+        $depoPurchasePpnRow = 0.0;
+        $depoReturDpp = 0.0;
+        $depoStockDpp = 0.0;
+        $depoStockTotalRow = 0.0;
+
+        foreach ($sheets as $sheetName => $rows) {
+            $t = trim($sheetName);
+
+            if (preg_match('/^(PURCHASE\s*DETAIL|PRIMARY)$/i', $t)) {
+                $header = $rows[1] ?? [];
+                $amtCol = 19;
+                $labelCol = 2;
+                foreach ($header as $ci => $colName) {
+                    $u = strtoupper(trim((string) $colName));
+                    if (str_contains($u, 'JUMLAH') && str_contains($u, 'RUPIAH')) {
+                        $amtCol = (int) $ci;
+                    } elseif (str_contains($u, 'NO') && str_contains($u, 'FAKTUR PAJAK')) {
+                        $labelCol = (int) $ci;
+                    }
+                }
+
+                foreach ($rows as $rn => $row) {
+                    if ($rn <= 1) {
+                        continue;
+                    }
+                    $matchedSummaryLabel = null;
+                    foreach (array_unique([$labelCol, 0, 1, 2]) as $checkCol) {
+                        $candidate = strtolower(trim((string) ($row[$checkCol] ?? '')));
+                        if (in_array($candidate, ['total qty', 'sub total', 'subtotal', 'ppn', 'ppnbm', 'total'], true)) {
+                            $matchedSummaryLabel = $candidate;
+
+                            break;
+                        }
+                    }
+                    $val = $this->cleanNumeric($row[$amtCol] ?? 0);
+                    if ($matchedSummaryLabel !== null) {
+                        if ($matchedSummaryLabel === 'ppn') {
+                            $depoPurchasePpnRow = $val;
+                        }
+
+                        continue;
+                    }
+                    if (abs($val) >= 0.01) {
+                        $depoPurchaseDpp += $val;
+                    }
+                }
+            } elseif (preg_match('/^RETUR\s*(KE|TO)?\s*ULI$/i', $t)) {
+                $hdrRowNum = 1;
+                $totalCol = 30;
+                $labelCol = 29;
+                foreach ($rows as $rn => $row) {
+                    if ($rn > 5) {
+                        break;
+                    }
+                    foreach ($row as $ci => $colName) {
+                        $u = strtoupper(trim((string) $colName));
+                        if (str_contains($u, 'TOTAL RUPIAH') || ($ci >= 25 && $u === 'TOTAL')) {
+                            $hdrRowNum = (int) $rn;
+                            $totalCol = (int) $ci;
+                            $labelCol = max(0, $totalCol - 1);
+
+                            break 2;
+                        }
+                    }
+                }
+
+                foreach ($rows as $rn => $row) {
+                    if ($rn <= $hdrRowNum) {
+                        continue;
+                    }
+                    $labelLeft = strtolower(trim((string) ($row[2] ?? ($row[0] ?? ''))));
+                    if (str_starts_with($labelLeft, 'print datetime') || str_starts_with($labelLeft, 'dari tanggal')) {
+                        continue;
+                    }
+                    $label = strtolower(trim((string) ($row[$labelCol] ?? '')));
+                    if (in_array($label, ['total', 'sub total', 'subtotal', 'ppn', 'ppnbm', 'supplier', 'harga.beli'], true)) {
+                        continue;
+                    }
+                    $val = $this->cleanNumeric($row[$totalCol] ?? 0);
+                    if ($val > 0.01) {
+                        $depoReturDpp += $val;
+                    }
+                }
+            } elseif (preg_match('/^(STOCK\s*AKHIR.*|STOK\s*AKHIR.*|STOK\s*AHIR.*|STOCK\s*GUDANG|DISTRIBUTOR\s*STOCK\s*REPORT|SG)$/i', $t)) {
+                $hdrRowNum = 2;
+                $pcodeCol = 0;
+                $beliCol = 10;
+                $sumLabelCol = 7;
+
+                foreach ($rows as $rn => $row) {
+                    if ($rn > 6) {
+                        break;
+                    }
+                    foreach ($row as $ci => $colName) {
+                        $u = strtoupper(trim((string) $colName));
+                        if ($u === 'PCODE') {
+                            $pcodeCol = (int) $ci;
+                            $hdrRowNum = (int) $rn;
+                        } elseif (str_contains($u, 'NILAI.RP.BELI') || str_contains($u, 'NILAI RP BELI')) {
+                            $beliCol = (int) $ci;
+                            $hdrRowNum = (int) $rn;
+                        } elseif (str_starts_with($u, 'RPP')) {
+                            $sumLabelCol = (int) $ci;
+                        }
+                    }
+                }
+
+                foreach ($rows as $rn => $row) {
+                    if ($rn <= $hdrRowNum) {
+                        continue;
+                    }
+                    $summaryLbl = strtolower(trim((string) ($row[$sumLabelCol] ?? ($row[$beliCol - 3] ?? ''))));
+                    if (in_array($summaryLbl, ['sub total', 'subtotal', 'ppn', 'ppnbm', 'total'], true)) {
+                        if ($summaryLbl === 'total') {
+                            $depoStockTotalRow = $this->cleanNumeric($row[$beliCol] ?? 0);
+                        }
+
+                        continue;
+                    }
+                    $pcode = trim((string) ($row[$pcodeCol] ?? ''));
+                    if ($pcode === '' || strcasecmp($pcode, 'Karton') === 0 || strcasecmp($pcode, 'PCODE') === 0) {
+                        continue;
+                    }
+                    $val = $this->cleanNumeric($row[$beliCol] ?? 0);
+                    if (abs($val) >= 0.01) {
+                        $depoStockDpp += $val;
+                    }
+                }
+            }
+        }
+
+        $depoPurchasePpn = ($depoPurchasePpnRow > 0.0 && abs($depoPurchasePpnRow - ($depoPurchaseDpp * 0.11)) <= max(5000.0, $depoPurchaseDpp * 0.002))
+            ? round($depoPurchasePpnRow, 2)
+            : round($depoPurchaseDpp * 0.11, 2);
+        $depoReturPpn = round($depoReturDpp * 0.11, 2);
+        $depoStockInclPpn = ($depoStockTotalRow > 0.0 && abs($depoStockTotalRow - ($depoStockDpp * 1.11)) <= max(5000.0, $depoStockDpp * 0.002))
+            ? round($depoStockTotalRow, 2)
+            : round($depoStockDpp * 1.11, 2);
+
+        $tahap1Meta['purchase_dpp'] += $depoPurchaseDpp;
+        $tahap1Meta['purchase_ppn'] += $depoPurchasePpn;
+        $tahap1Meta['retur_dpp'] += $depoReturDpp;
+        $tahap1Meta['retur_ppn'] += $depoReturPpn;
+        $tahap1Meta['stock_dpp'] += $depoStockDpp;
+        $tahap1Meta['stock_incl_ppn'] += $depoStockInclPpn;
+
+        $filesSummary[] = "{$name} [Tahap 1 — {$entityCode}]: Beli DPP Rp ".number_format($depoPurchaseDpp, 0, ',', '.').', Retur ULI Rp '.number_format($depoReturDpp, 0, ',', '.').', Stok Akhir Rp '.number_format($depoStockInclPpn, 0, ',', '.').'.';
+    }
+
+    /**
      * Susun Neraca Sementara Unilever (MJP) berbasis carry-forward + Kas Kecil + Bank Book + Mutasi Hutang/Pajak/Aset & Laba Berjalan.
      *
      * @param  array<string, array<string, mixed>>  $aggregated
@@ -2025,10 +2627,12 @@ class TempImportService
      *   has_bank_book: bool,
      *   has_kas_kecil: bool,
      *   has_biaya_detail: bool,
+     *   has_tahap1?: bool,
      *   depreciation_total: float,
      *   kas_kecil_closing: float,
      *   extract_bruto: array{net_sales: float, tax: float},
-     *   bank: array<string, float|int>
+     *   bank: array<string, float|int>,
+     *   tahap1?: array<string, mixed>
      * }  $meta
      * @param  array<int, string>  $warnings
      */
@@ -2049,6 +2653,25 @@ class TempImportService
 
         if ($meta['has_kas_kecil']) {
             $this->mutateTempBsRow($bsRows, 'asset', 'A.1', 'Kas Kecil di Depo', (float) $meta['kas_kecil_closing'], false, 'Saldo akhir Kas Kecil 7 depo');
+        }
+
+        if (! empty($meta['has_tahap1']) && ! empty($meta['tahap1'])) {
+            $t1 = $meta['tahap1'];
+            $stockIncl = (float) ($t1['stock_incl_ppn'] ?? 0.0);
+            if ($stockIncl > 0.01) {
+                $this->mutateTempBsRow($bsRows, 'asset', 'C.1', 'Persediaan Barang Baik', $stockIncl, false, 'Stock Akhir Tahap 1 per 8 depo (Nilai Beli + PPN)');
+            }
+
+            $netPurchGross = ((float) ($t1['purchase_dpp'] ?? 0.0) + (float) ($t1['purchase_ppn'] ?? 0.0))
+                - ((float) ($t1['retur_dpp'] ?? 0.0) + (float) ($t1['retur_ppn'] ?? 0.0));
+            if (abs($netPurchGross) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'liability', 'E', 'Hutang Dagang', $netPurchGross, true, 'Penambahan Pembelian DO dikurangi Retur ULI Tahap 1 (incl. PPN)');
+            }
+
+            $netInputVat = (float) ($t1['purchase_ppn'] ?? 0.0) - (float) ($t1['retur_ppn'] ?? 0.0);
+            if (abs($netInputVat) >= 0.01) {
+                $this->mutateTempBsRow($bsRows, 'liability', 'F', 'Hutang Pajak', -$netInputVat, true, 'PPN Masukan Pembelian dikurangi Retur ULI Tahap 1');
+            }
         }
 
         if ($meta['has_bank_book']) {
@@ -2122,7 +2745,11 @@ class TempImportService
             );
         }
 
-        $warnings[] = 'Neraca Sementara Unilever (MJP) disusun dari saldo akhir bulan lalu + Kas Kecil Depo (A.1), Bank Book (A.3), Pelunasan ULI/Pajak/MJS/Danamon, Depresiasi & Laba Berjalan. Karena Pembelian DO, Stock Opname (Persediaan C.1), & HPP (COGS) belum masuk sebelum Closing Accurate, posisi Aktiva vs Pasiva masih menunjukkan selisih sementara.';
+        if (! empty($meta['has_tahap1'])) {
+            $warnings[] = 'Neraca Sementara Unilever (MJP) sudah memasukkan Persediaan Akhir (C.1), Pembelian DO + Hutang Dagang (E), PPN Masukan (F), HPP/COGS, Kas Kecil (A.1), Bank Book (A.3), & Laba Berjalan. Selisih Aktiva vs Pasiva yang masih muncul berasal dari beda waktu akrual biaya depo vs kas keluar Bank Book, Cash in Transit, Kas Besar Depo (A.2), & Klaim ISR Tahap 2 yang baru final saat Closing.';
+        } else {
+            $warnings[] = 'Neraca Sementara Unilever (MJP) disusun dari saldo akhir bulan lalu + Kas Kecil Depo (A.1), Bank Book (A.3), Pelunasan ULI/Pajak/MJS/Danamon, Depresiasi & Laba Berjalan. Karena Pembelian DO, Stock Opname (Persediaan C.1), & HPP (COGS) belum masuk sebelum Closing Accurate, posisi Aktiva vs Pasiva masih menunjukkan selisih sementara.';
+        }
     }
 
     /**

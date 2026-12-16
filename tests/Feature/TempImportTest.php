@@ -2287,6 +2287,132 @@ class TempImportTest extends TestCase
         @unlink($bankBookPath);
     }
 
+    public function test_fmcg_parses_tahap1_zip_bundle_with_purchases_returns_stock_and_cogs(): void
+    {
+        $octSeed = [
+            ['asset', 'A.3', 'Kas Di Bank', 100000000.0],
+            ['asset', 'B.1', 'Piutang Dagang Outlet', 100000000.0],
+            ['asset', 'C.1', 'Persediaan Barang Baik', 200000000.0],
+            ['liability', 'E', 'Hutang Dagang', 50000000.0],
+            ['liability', 'F', 'Hutang Pajak', 10000000.0],
+            ['equity', null, 'Current year income (nett)', 40000000.0],
+            ['equity', null, 'Retained Earning', 300000000.0],
+        ];
+        foreach ($octSeed as [$cat, $code, $name, $amt]) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => 'fmcg',
+                'entity_code' => 'MJP',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'category' => $cat,
+                'account_code' => $code,
+                'account_name' => $name,
+                'amount' => $amt,
+                'status' => 'final',
+                'source_type' => 'excel_closing',
+            ]);
+        }
+
+        $uidPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['DISTID;INVNUMBER;BILLING TYPE;INVDATE;GSV;DISCOUNT;TAX'], null, 'A1');
+            $ws->fromArray(['15342449;INV01;SALES INVOICE;2026-11-10;100000000;0;11000000'], null, 'A2');
+        }, 'UID Extract NOV BANYUMAS.xlsx');
+
+        $bankBookPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('BCA118');
+            $ws->fromArray(['Date', 'Desc. 1', 'Desc. 2', 'Dr.', 'Cr.', 'Balance', 'Categories', 'Depo', 'Account No.'], null, 'A5');
+            $ws->fromArray([null, 'Beg Balance', null, null, null, 100000000], null, 'A6');
+            $ws->fromArray([46330, 'setor penjualan', 'sales', 80000000, 0, null, 'Sales Cash Book', 'BMG'], null, 'A7');
+            $ws->fromArray([46332, 'bms bayar uli', 'hutang dagang uli bms', 0, 60000000, null, 'Ops Cost', 'BMS'], null, 'A8');
+            $ws->fromArray([46333, 'ppn mjp', 'pajak mjp', 0, 5000000, null, 'Ops Cost', 'HO'], null, 'A9');
+        }, '2026 11 MJP Bank Book.xlsx');
+
+        // Tahap 1 BMS: Purchase detail 50M + Filtered summary row (must use detail sum 50M!), Retur 5M, Stock DPP 100M (incl PPN 111M) with LIFEBUOY BW TOTAL 10
+        $tahap1Bms = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $pur = $ss->getActiveSheet();
+            $pur->setTitle('PURCHASE DETAIL');
+            $pur->setCellValue('C1', 'No Faktur Pajak');
+            $pur->setCellValue('T1', 'Jumlah . Rupiah');
+            $pur->setCellValue('C2', 'FP1')->setCellValue('T2', 30000000);
+            $pur->setCellValue('C3', 'FP2')->setCellValue('T3', 20000000);
+            $pur->setCellValue('C4', 'Sub Total')->setCellValue('T4', 10000000); // simulasi filter Excel terpotong
+            $pur->setCellValue('C5', 'PPN')->setCellValue('T5', 1100000);
+
+            $ret = $ss->createSheet();
+            $ret->setTitle('RETUR KE ULI');
+            $ret->setCellValue('A1', 'Nodokumen')->setCellValue('AE1', 'Total Rupiah');
+            $ret->setCellValue('A3', '201')->setCellValue('AE3', 5000000);
+
+            $stk = $ss->createSheet();
+            $stk->setTitle('STOCK AKHIR GUDANG UTAMA');
+            $stk->setCellValue('A2', 'PCODE')->setCellValue('B2', 'Nama Barang')->setCellValue('H2', 'RPP')->setCellValue('K2', 'Nilai.RP.Beli');
+            $stk->setCellValue('A4', '65620604')->setCellValue('B4', 'LIFEBUOY BW TOTAL 10 12X180G')->setCellValue('K4', 40000000);
+            $stk->setCellValue('A5', '64873190')->setCellValue('B5', 'ROYCO BEEF')->setCellValue('K5', 60000000);
+            $stk->setCellValue('H6', 'Sub Total')->setCellValue('K6', 100000000);
+            $stk->setCellValue('H7', 'PPN')->setCellValue('K7', 11000000);
+            $stk->setCellValue('H8', 'Total')->setCellValue('K8', 111000000);
+        }, '2026 11 MJP Accounting Data Request Depo Banyumas GT Tahap 1.xlsx');
+
+        // Tahap 1 PML menggunakan nama sheet PRIMARY & SG (40M Purchase DPP, 80M Stock DPP = 88.8M incl PPN)
+        $tahap1Pml = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $pur = $ss->getActiveSheet();
+            $pur->setTitle('PRIMARY');
+            $pur->setCellValue('C1', 'No Faktur Pajak');
+            $pur->setCellValue('T1', 'Jumlah . Rupiah');
+            $pur->setCellValue('C2', 'FP3')->setCellValue('T2', 40000000);
+            $pur->setCellValue('C3', 'PPN')->setCellValue('T3', 4400000);
+
+            $stk = $ss->createSheet();
+            $stk->setTitle('SG');
+            $stk->setCellValue('A2', 'PCODE')->setCellValue('B2', 'Nama Barang')->setCellValue('H2', 'RPP')->setCellValue('K2', 'Nilai.RP.Beli');
+            $stk->setCellValue('A4', '64378615')->setCellValue('B4', 'ROYCO MUSHROOM')->setCellValue('K4', 80000000);
+            $stk->setCellValue('H5', 'Total')->setCellValue('K5', 88800000);
+        }, 'TAHAP 1 NOVEMBER 2026 MJP Accounting Data Request Depo MJP PML.xlsx');
+
+        // Tahap 2 workbook inside ZIP must be gracefully skipped without throwing
+        $tahap2Promo = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->setTitle('Monitoring Claim');
+            $ws->fromArray(['Claim ISR', 1000000], null, 'A1');
+        }, '2026 11 MJP Banyumas GT Closing Data Request Tahap 2.xlsx');
+
+        $zipPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('t1_bundle_').'_tahap1.zip';
+        $zip = new \ZipArchive;
+        $zip->open($zipPath, \ZipArchive::CREATE);
+        $zip->addFile($tahap1Bms, 'BMS/2026 11 MJP Accounting Data Request Depo Banyumas GT Tahap 1.xlsx');
+        $zip->addFile($tahap1Pml, 'PML/TAHAP 1 NOVEMBER 2026 MJP Accounting Data Request Depo MJP PML.xlsx');
+        $zip->addFile($tahap2Promo, 'BMS/2026 11 MJP Banyumas GT Closing Data Request Tahap 2.xlsx');
+        $zip->close();
+
+        $preview = app(TempImportService::class)->previewTempImport('fmcg', [
+            ['path' => $uidPath, 'name' => 'UID Extract NOV BANYUMAS.xlsx'],
+            ['path' => $bankBookPath, 'name' => '2026 11 MJP Bank Book.xlsx'],
+            ['path' => $zipPath, 'name' => '2026 11 MJP Tahap 1 Bundle.zip'],
+        ], ['period' => '2026-11', 'filter_period' => true]);
+
+        // COGS = Oct C.1 (200M) + Net Purch DPP (50M + 40M - 5M = 85M) - Stock Akhir Incl PPN (111M + 88.8M = 199.8M) = 85.2M
+        $this->assertEqualsWithDelta(85200000.0, (float) $preview['summary']['cogs'], 0.01);
+        $this->assertEqualsWithDelta(14800000.0, (float) $preview['summary']['net_profit'], 0.01);
+
+        $bs = collect($preview['records'])->where('report_type', 'balance_sheet')->keyBy('account_name');
+        // C.1 = 199.8M, E = 50M + (85M * 1.11 = 94.35M) - 60M = 84.35M, F = 10M + 11M - 9.35M - 5M = 6.65M
+        $this->assertEqualsWithDelta(199800000.0, (float) $bs['Persediaan Barang Baik']['amount'], 0.01);
+        $this->assertEqualsWithDelta(84350000.0, (float) $bs['Hutang Dagang']['amount'], 0.01);
+        $this->assertEqualsWithDelta(6650000.0, (float) $bs['Hutang Pajak']['amount'], 0.01);
+
+        $diff = (float) $preview['summary']['asset'] - ((float) $preview['summary']['liability'] + (float) $preview['summary']['equity']);
+        $this->assertEqualsWithDelta(0.0, $diff, 0.01);
+
+        @unlink($uidPath);
+        @unlink($bankBookPath);
+        @unlink($tahap1Bms);
+        @unlink($tahap1Pml);
+        @unlink($tahap2Promo);
+        @unlink($zipPath);
+    }
+
     /**
      * @param  callable(Spreadsheet): void  $builder
      */
