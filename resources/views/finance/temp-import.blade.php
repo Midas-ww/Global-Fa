@@ -783,7 +783,7 @@ async function executeTempPreviewPipeline(filesToProcess, { onProgress, onStageT
                 onStageText(`Mengunggah bertahap: ${file.name}...`);
             }
             const uploadId = await window.uploadExcelInChunks(file, {
-                chunkUrl: "{{ route('finance.uploads.chunk') }}",
+                chunkUrl: "{{ route('finance.uploads.chunk', [], false) }}",
                 csrfToken: '{{ csrf_token() }}',
                 onProgress: (info) => {
                     if (typeof onProgress === 'function') onProgress(info);
@@ -800,11 +800,12 @@ async function executeTempPreviewPipeline(filesToProcess, { onProgress, onStageT
         onStageText('Upload 100% — Sedang membaca & merangkum isi Excel di server...');
     }
 
-    const res = await fetch("{{ route('finance.temp-import.preview') }}", {
+    const res = await fetch("{{ route('finance.temp-import.preview', [], false) }}", {
         method: 'POST',
         headers: {
             'X-CSRF-TOKEN': '{{ csrf_token() }}',
-            'Accept': 'application/json'
+            'Accept': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
         },
         body: formData
     });
@@ -1155,12 +1156,13 @@ async function commitTempPreview() {
     btn.querySelector('span').innerText = 'Menyimpan Data Sementara...';
 
     try {
-        const res = await fetch("{{ route('finance.temp-import.commit') }}", {
+        const res = await fetch("{{ route('finance.temp-import.commit', [], false) }}", {
             method: 'POST',
             headers: {
                 'X-CSRF-TOKEN': '{{ csrf_token() }}',
                 'Content-Type': 'application/json',
-                'Accept': 'application/json'
+                'Accept': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest'
             },
             body: JSON.stringify({
                 business_unit_code: currentPreviewPayload.business_unit_code,
