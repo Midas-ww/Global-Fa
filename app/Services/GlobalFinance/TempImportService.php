@@ -682,6 +682,11 @@ class TempImportService
                 ];
                 $cogsByPeriod = [];
                 $unmatchedSkuNames = [];
+                $datePeriodCache = [];
+                $wantedCols = array_values(array_filter(
+                    [$cDate, $cTipe, $cStatus, $cDpp, $cTax, $cProdName, $cQty],
+                    fn (mixed $idx): bool => $idx !== null
+                ));
 
                 $this->iterateFileRows($path, function (array $row) use (
                     &$aggregated,
@@ -691,6 +696,7 @@ class TempImportService
                     &$cogsByPeriod,
                     &$unmatchedSkuNames,
                     &$skuPriceCache,
+                    &$datePeriodCache,
                     $cDate,
                     $cTipe,
                     $cStatus,
@@ -714,10 +720,12 @@ class TempImportService
 
                     $rowPeriod = $targetPeriod;
                     if ($cDate !== null && isset($row[$cDate]) && $row[$cDate] !== '') {
-                        $dt = $this->parseFlexibleDate($row[$cDate]);
-                        if ($dt) {
-                            $rowPeriod = $dt->format('Y-m-01');
+                        $rawDateKey = (string) $row[$cDate];
+                        if (! array_key_exists($rawDateKey, $datePeriodCache)) {
+                            $dt = $this->parseFlexibleDate($row[$cDate]);
+                            $datePeriodCache[$rawDateKey] = $dt ? $dt->format('Y-m-01') : $targetPeriod;
                         }
+                        $rowPeriod = $datePeriodCache[$rawDateKey];
                     }
                     if ($filterTargetPeriod && $rowPeriod !== $targetPeriod) {
                         return;
@@ -772,7 +780,7 @@ class TempImportService
                             }
                         }
                     }
-                }, $targetSheetName);
+                }, $targetSheetName, ! empty($wantedCols) ? $wantedCols : null);
 
                 $sheetTag = $targetSheetName !== null ? " [sheet: {$targetSheetName}]" : '';
                 $filesSummary[] = "{$name}{$sheetTag}: DBE Penjualan ({$stats['jual']} baris JUAL, {$stats['retur']} RETUR, {$stats['prodsupp']} PRODSUPP bonus diabaikan)";
@@ -7638,19 +7646,57 @@ class TempImportService
     {
         $headers = [];
         if ($this->isZipXlsx($filePath)) {
-            $this->streamXlsxSheet($filePath, function (array $row, int $rowNumber) use (&$headers): bool {
-                if ($rowNumber === 1) {
-                    foreach ($row as $idx => $val) {
-                        $headers[(int) $idx] = trim((string) $val);
-                    }
+            $zip = new ZipArchive;
+            if ($zip->open($filePath) === true) {
+                try {
+                    $sheetEntry = $this->resolveFirstWorksheetEntry($zip, $targetSheetName);
+                    $stream = $zip->getStream($sheetEntry);
+                    if ($stream !== false) {
+                        $buf = '';
+                        while (! feof($stream)) {
+                            $buf .= (string) fread($stream, 65536);
+                            if (str_contains($buf, '</row>') || str_contains($buf, '<sheetData/>')) {
+                                break;
+                            }
+                        }
+                        fclose($stream);
 
-                    return false;
+                        $firstRowPos = strpos($buf, '<row');
+                        $firstEndPos = $firstRowPos !== false ? strpos($buf, '</row>', $firstRowPos) : false;
+                        if ($firstRowPos !== false && $firstEndPos !== false) {
+                            $rowXml = substr($buf, $firstRowPos, $firstEndPos - $firstRowPos + 6);
+                            $openEnd = strpos($rowXml, '>');
+                            $rowAttr = $openEnd !== false ? substr($rowXml, 0, $openEnd) : '';
+                            $rowNum = preg_match('/\br="(\d+)"/', $rowAttr, $rm) === 1 ? (int) $rm[1] : 1;
+
+                            if ($rowNum === 1) {
+                                $colCache = [];
+                                $rawCells = $this->extractXlsxRowCells($rowXml, $colCache);
+                                $neededStrings = [];
+                                foreach ($rawCells as $cellInfo) {
+                                    if ($cellInfo['is_shared'] && $cellInfo['value'] !== '') {
+                                        $neededStrings[] = (int) $cellInfo['value'];
+                                    }
+                                }
+                                $sharedStrings = ! empty($neededStrings)
+                                    ? $this->readXlsxSharedStringsUpTo($zip, max($neededStrings))
+                                    : [];
+
+                                foreach ($rawCells as $colIdx => $cellInfo) {
+                                    $val = $cellInfo['is_shared']
+                                        ? ($sharedStrings[(int) $cellInfo['value']] ?? '')
+                                        : $cellInfo['value'];
+                                    $headers[(int) $colIdx] = trim((string) $val);
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    $zip->close();
                 }
 
-                return true;
-            }, $targetSheetName);
-
-            return $headers;
+                return $headers;
+            }
         }
 
         $reader = IOFactory::createReaderForFile($filePath);
@@ -7673,8 +7719,9 @@ class TempImportService
      * Iterasi setiap baris data (mulai baris 2) dengan memori rendah untuk file XLSX besar.
      *
      * @param  callable(array<int, mixed>): void  $callback
+     * @param  array<int, int>|null  $onlyColIndices
      */
-    protected function iterateFileRows(string $filePath, callable $callback, ?string $targetSheetName = null): void
+    protected function iterateFileRows(string $filePath, callable $callback, ?string $targetSheetName = null, ?array $onlyColIndices = null): void
     {
         if ($this->isZipXlsx($filePath)) {
             $this->streamXlsxSheet($filePath, function (array $row, int $rowNumber) use ($callback): bool {
@@ -7683,7 +7730,7 @@ class TempImportService
                 }
 
                 return true;
-            }, $targetSheetName);
+            }, $targetSheetName, $onlyColIndices);
 
             return;
         }
@@ -7799,11 +7846,12 @@ class TempImportService
     }
 
     /**
-     * Streaming reader XLSX berbasis ZipArchive + XMLReader agar file 90+ MB (seperti DBE) hemat RAM.
+     * Streaming reader XLSX berbasis ZipArchive tanpa menyalin XML ke disk, mendukung filter kolom opsional.
      *
      * @param  callable(array<int, mixed>, int): bool  $onRow  Return false untuk berhenti lebih awal.
+     * @param  array<int, int>|null  $onlyColIndices
      */
-    protected function streamXlsxSheet(string $filePath, callable $onRow, ?string $targetSheetName = null): void
+    protected function streamXlsxSheet(string $filePath, callable $onRow, ?string $targetSheetName = null, ?array $onlyColIndices = null): void
     {
         $zip = new ZipArchive;
         if ($zip->open($filePath) !== true) {
@@ -7819,90 +7867,283 @@ class TempImportService
                 throw new \RuntimeException("Worksheet '{$sheetEntry}' tidak ditemukan dalam XLSX.");
             }
 
-            $tempXml = tempnam(sys_get_temp_dir(), 'xsheet_');
-            $out = fopen($tempXml, 'wb');
-            stream_copy_to_stream($stream, $out);
-            fclose($out);
-            fclose($stream);
+            $wantedMap = $onlyColIndices !== null ? array_flip($onlyColIndices) : null;
+            $wantedLetters = null;
+            if ($onlyColIndices !== null) {
+                $wantedLetters = [];
+                foreach ($onlyColIndices as $cIdx) {
+                    $colStr = Coordinate::stringFromColumnIndex((int) $cIdx + 1);
+                    $wantedLetters[$colStr] = (int) $cIdx;
+                }
+            }
 
             try {
-                $reader = new XMLReader;
-                $reader->open($tempXml);
-
+                $buf = '';
                 $currentRowNum = 0;
-                $currentRow = [];
-                $inRow = false;
-                $cellColIdx = 0;
-                $cellType = '';
-                $inValue = false;
-                $inInline = false;
-                $cellText = '';
                 $colCache = [];
+                $stopped = false;
 
-                while ($reader->read()) {
-                    if ($reader->nodeType === XMLReader::ELEMENT) {
-                        $name = $reader->localName;
-                        if ($name === 'rPr') {
-                            $reader->next();
+                $processXmlBlock = function (string $block) use (
+                    &$currentRowNum,
+                    &$colCache,
+                    &$stopped,
+                    $wantedMap,
+                    $wantedLetters,
+                    &$sharedStrings,
+                    $onRow
+                ): void {
+                    $rowParts = explode('</row>', $block);
+                    array_pop($rowParts);
+
+                    foreach ($rowParts as $rp) {
+                        $rowStart = strpos($rp, '<row');
+                        if ($rowStart === false) {
+                            continue;
+                        }
+                        $tagEnd = strpos($rp, '>', $rowStart);
+                        if ($tagEnd === false) {
+                            continue;
+                        }
+                        $rowHeader = substr($rp, $rowStart, $tagEnd - $rowStart);
+                        if (preg_match('/\br="(\d+)"/', $rowHeader, $rm) === 1) {
+                            $currentRowNum = (int) $rm[1];
+                        } else {
+                            $currentRowNum++;
+                        }
+
+                        if ($rp[$tagEnd - 1] === '/') {
+                            if ($onRow([], $currentRowNum) === false) {
+                                $stopped = true;
+
+                                return;
+                            }
 
                             continue;
                         }
-                        if ($name === 'row') {
-                            $inRow = true;
-                            $currentRowNum = (int) ($reader->getAttribute('r') ?: ($currentRowNum + 1));
-                            $currentRow = [];
-                        } elseif ($inRow && $name === 'c') {
-                            $ref = $reader->getAttribute('r') ?: '';
-                            $cellColIdx = $ref !== ''
-                                ? $this->cellRefToColIndex($ref, $colCache)
-                                : count($currentRow);
-                            $cellType = $reader->getAttribute('t') ?: '';
-                            $cellText = '';
-                            $inValue = false;
-                            $inInline = false;
 
-                            if ($reader->isEmptyElement) {
-                                $currentRow[$cellColIdx] = '';
+                        $rowVals = [];
+                        $cParts = explode('<c ', substr($rp, $tagEnd + 1));
+                        $cCount = count($cParts);
+                        $seqCol = 0;
+
+                        for ($i = 1; $i < $cCount; $i++) {
+                            $cell = $cParts[$i];
+                            $cOpenEnd = strpos($cell, '>');
+                            if ($cOpenEnd === false) {
+                                continue;
                             }
-                        } elseif ($inRow && $name === 'v') {
-                            $inValue = true;
-                        } elseif ($inRow && $name === 'is') {
-                            $inInline = true;
-                        }
-                    } elseif ($reader->nodeType === XMLReader::TEXT || $reader->nodeType === XMLReader::CDATA) {
-                        if ($inValue || $inInline) {
-                            $cellText .= $reader->value;
-                        }
-                    } elseif ($reader->nodeType === XMLReader::END_ELEMENT) {
-                        $name = $reader->localName;
-                        if ($name === 'v') {
-                            $inValue = false;
-                        } elseif ($name === 'is') {
-                            $inInline = false;
-                        } elseif ($name === 'c' && $inRow) {
-                            if ($cellType === 's') {
-                                $ssIdx = (int) $cellText;
-                                $currentRow[$cellColIdx] = $sharedStrings[$ssIdx] ?? '';
+
+                            $attrs = substr($cell, 0, $cOpenEnd);
+                            $rPos = strpos($attrs, 'r="');
+                            if ($rPos !== false) {
+                                $rStart = $rPos + 3;
+                                $rEnd = strpos($attrs, '"', $rStart);
+                                $ref = $rEnd !== false ? substr($attrs, $rStart, $rEnd - $rStart) : '';
+
+                                if ($wantedLetters !== null && $ref !== '') {
+                                    $colLetters = rtrim($ref, '0123456789');
+                                    if (! isset($wantedLetters[$colLetters])) {
+                                        continue;
+                                    }
+                                    $colIdx = $wantedLetters[$colLetters];
+                                } else {
+                                    $colIdx = $ref !== '' ? $this->cellRefToColIndex($ref, $colCache) : $seqCol;
+                                    if ($wantedMap !== null && ! isset($wantedMap[$colIdx])) {
+                                        $seqCol = $colIdx + 1;
+
+                                        continue;
+                                    }
+                                }
                             } else {
-                                $currentRow[$cellColIdx] = $cellText;
+                                $colIdx = $seqCol;
+                                if ($wantedMap !== null && ! isset($wantedMap[$colIdx])) {
+                                    $seqCol++;
+
+                                    continue;
+                                }
                             }
-                        } elseif ($name === 'row' && $inRow) {
-                            $inRow = false;
-                            $shouldContinue = $onRow($currentRow, $currentRowNum);
-                            if ($shouldContinue === false) {
-                                break;
+                            $seqCol = $colIdx + 1;
+
+                            if ($cOpenEnd > 0 && $cell[$cOpenEnd - 1] === '/') {
+                                $rowVals[$colIdx] = '';
+
+                                continue;
                             }
+
+                            $body = substr($cell, $cOpenEnd + 1);
+                            $val = '';
+
+                            if (str_contains($body, '<v')) {
+                                $vStart = strpos($body, '<v');
+                                $vGt = strpos($body, '>', $vStart);
+                                $vEnd = $vGt !== false ? strpos($body, '</v>', $vGt + 1) : false;
+                                if ($vGt !== false && $vEnd !== false && $body[$vGt - 1] !== '/') {
+                                    $raw = substr($body, $vGt + 1, $vEnd - $vGt - 1);
+                                    if (str_contains($attrs, 't="s"')) {
+                                        $val = $sharedStrings[(int) $raw] ?? '';
+                                    } else {
+                                        $val = str_contains($raw, '&')
+                                            ? html_entity_decode($raw, ENT_QUOTES | ENT_XML1, 'UTF-8')
+                                            : $raw;
+                                    }
+                                }
+                            } elseif (str_contains($body, '<is')) {
+                                $isStart = strpos($body, '<is');
+                                $isGt = strpos($body, '>', $isStart);
+                                $isEnd = $isGt !== false ? strpos($body, '</is>', $isGt + 1) : false;
+                                if ($isGt !== false && $isEnd !== false) {
+                                    $isBody = substr($body, $isGt + 1, $isEnd - $isGt - 1);
+                                    if (str_contains($isBody, '<rPr>')) {
+                                        $isBody = preg_replace('/<rPr>.*?<\/rPr>/s', '', $isBody) ?? $isBody;
+                                    }
+                                    $stripped = strip_tags($isBody);
+                                    $val = str_contains($stripped, '&')
+                                        ? html_entity_decode($stripped, ENT_QUOTES | ENT_XML1, 'UTF-8')
+                                        : $stripped;
+                                }
+                            }
+
+                            $rowVals[$colIdx] = $val;
+                        }
+
+                        if ($onRow($rowVals, $currentRowNum) === false) {
+                            $stopped = true;
+
+                            return;
                         }
                     }
+                };
+
+                while (! feof($stream) && ! $stopped) {
+                    $buf .= (string) fread($stream, 2097152);
+                    $lastEnd = strrpos($buf, '</row>');
+                    if ($lastEnd === false) {
+                        continue;
+                    }
+                    $ready = substr($buf, 0, $lastEnd + 6);
+                    $buf = substr($buf, $lastEnd + 6);
+                    $processXmlBlock($ready);
                 }
 
-                $reader->close();
+                if (! $stopped && $buf !== '' && str_contains($buf, '</row>')) {
+                    $processXmlBlock($buf);
+                }
             } finally {
-                @unlink($tempXml);
+                fclose($stream);
             }
         } finally {
             $zip->close();
         }
+    }
+
+    /**
+     * Ekstrak pasangan indeks kolom & metadata sel mentah dari XML satu baris &lt;row&gt; (khusus pembacaan header cepat).
+     *
+     * @param  array<string, int>  $colCache
+     * @return array<int, array{is_shared: bool, value: string}>
+     */
+    protected function extractXlsxRowCells(string $rowXml, array &$colCache): array
+    {
+        $cells = [];
+        $tagEnd = strpos($rowXml, '>');
+        if ($tagEnd === false) {
+            return $cells;
+        }
+        $cParts = explode('<c ', substr($rowXml, $tagEnd + 1));
+        $seqCol = 0;
+
+        for ($i = 1, $n = count($cParts); $i < $n; $i++) {
+            $cell = $cParts[$i];
+            $cOpenEnd = strpos($cell, '>');
+            if ($cOpenEnd === false) {
+                continue;
+            }
+
+            $attrs = substr($cell, 0, $cOpenEnd);
+            $colIdx = $seqCol;
+            if (preg_match('/\br="([^"]+)"/', $attrs, $rm) === 1) {
+                $colIdx = $this->cellRefToColIndex($rm[1], $colCache);
+            }
+            $seqCol = $colIdx + 1;
+
+            $isShared = str_contains($attrs, 't="s"');
+            $body = substr($cell, $cOpenEnd + 1);
+            $val = '';
+            if (preg_match('/<v[^>]*>(.*?)<\/v>/s', $body, $vm) === 1) {
+                $val = $isShared
+                    ? $vm[1]
+                    : (str_contains($vm[1], '&') ? html_entity_decode($vm[1], ENT_QUOTES | ENT_XML1, 'UTF-8') : $vm[1]);
+            } elseif (preg_match('/<is[^>]*>(.*?)<\/is>/s', $body, $im) === 1) {
+                $isBody = preg_replace('/<rPr>.*?<\/rPr>/s', '', $im[1]) ?? $im[1];
+                $stripped = strip_tags($isBody);
+                $val = str_contains($stripped, '&') ? html_entity_decode($stripped, ENT_QUOTES | ENT_XML1, 'UTF-8') : $stripped;
+                $isShared = false;
+            }
+
+            $cells[$colIdx] = ['is_shared' => $isShared, 'value' => $val];
+        }
+
+        return $cells;
+    }
+
+    /**
+     * Ekstrak daftar sharedStrings dari arsip XLSX hingga indeks tertentu saja (untuk header baris 1).
+     *
+     * @return array<int, string>
+     */
+    protected function readXlsxSharedStringsUpTo(ZipArchive $zip, int $maxIndex): array
+    {
+        $stream = $zip->getStream('xl/sharedStrings.xml');
+        if ($stream === false) {
+            return [];
+        }
+
+        $tempXml = tempnam(sys_get_temp_dir(), 'xss_hdr_');
+        $out = fopen($tempXml, 'wb');
+        stream_copy_to_stream($stream, $out);
+        fclose($out);
+        fclose($stream);
+
+        $strings = [];
+
+        try {
+            $reader = new XMLReader;
+            $reader->open($tempXml);
+            $inSi = false;
+            $inText = false;
+            $buf = '';
+
+            while ($reader->read()) {
+                if ($reader->nodeType === XMLReader::ELEMENT) {
+                    if ($reader->localName === 'si') {
+                        $inSi = true;
+                        $buf = '';
+                    } elseif ($inSi && $reader->localName === 't') {
+                        $inText = true;
+                    }
+                } elseif ($reader->nodeType === XMLReader::TEXT || $reader->nodeType === XMLReader::CDATA) {
+                    if ($inSi && $inText) {
+                        $buf .= $reader->value;
+                    }
+                } elseif ($reader->nodeType === XMLReader::END_ELEMENT) {
+                    if ($reader->localName === 't') {
+                        $inText = false;
+                    } elseif ($reader->localName === 'si' && $inSi) {
+                        $inSi = false;
+                        $strings[] = $buf;
+                        if (count($strings) > $maxIndex) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            $reader->close();
+        } finally {
+            @unlink($tempXml);
+        }
+
+        return $strings;
     }
 
     /**
