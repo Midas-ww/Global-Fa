@@ -972,6 +972,100 @@ class TempImportTest extends TestCase
         $this->assertEquals(1000000.0, $resCcod->json('preview.summary.cogs'));
     }
 
+    public function test_abc_exported_two_page_pnl_with_indonesian_numbers_previews_and_commits_cleanly(): void
+    {
+        $plPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $p1 = $ss->getActiveSheet();
+            $p1->setTitle('Page 1');
+            $p1->setCellValue('B4', 'Description');
+            $p1->setCellValue('J4', 'PEKALONGAN');
+            $p1->setCellValue('N4', 'Banjar');
+            $p1->setCellValue('R4', 'Cirebon');
+            $p1->setCellValue('B5', 'OPERATING REVENUE');
+            $p1->setCellValue('C6', 'Pendapatan');
+            $p1->setCellValue('E8', 'Penjualan Reguler');
+            $p1->setCellValue('J8', '1.000.000.000,50');
+            $p1->setCellValue('N8', '50.000.000,00');
+            $p1->setCellValue('R8', '200.000.000,00');
+            $p1->setCellValue('E13', 'Retur / Revisi Reguler');
+            $p1->setCellValue('J13', '-25.000.000,50');
+            $p1->setCellValue('B20', 'Total OPERATING REVENUE');
+            $p1->setCellValue('J20', '975.000.000,00');
+            $p1->setCellValue('C22', 'Distributor Buying Price (COGS)');
+            $p1->setCellValue('J22', '800.000.000,00');
+            $p1->setCellValue('B24', 'Total Cost of Goods Sold');
+            $p1->setCellValue('J24', '800.000.000,00');
+            $p1->setCellValue('F30', 'Biaya Gaji + Tunjangan Tetap');
+            $p1->setCellValue('J30', '60.000.000,00');
+            $p1->setCellValue('E58', 'Biaya Sewa Gudang');
+            $p1->setCellValue('J58', '4.166.667,00');
+            $p1->setCellValue('B61', 'Total Operating Expenses');
+            $p1->setCellValue('J61', '64.166.667,00');
+
+            $p2 = $ss->createSheet();
+            $p2->setTitle('Page 2');
+            $p2->setCellValue('B1', 'Description');
+            $p2->setCellValue('J1', 'TEGAL');
+            $p2->setCellValue('P1', 'SEMARANG');
+            $p2->setCellValue('T1', 'WONOSOBO');
+            $p2->setCellValue('E8', 'Penjualan Reguler');
+            $p2->setCellValue('J8', '500.000.000,00');
+            $p2->setCellValue('P8', '750.000.000,00');
+            $p2->setCellValue('T8', '100.000.000,00');
+            $p2->setCellValue('B19', 'Total OPERATING REVENUE');
+            $p2->setCellValue('C21', 'Distributor Buying Price (COGS)');
+            $p2->setCellValue('P21', '650.000.000,00');
+            $p2->setCellValue('B23', 'Total Cost of Goods Sold');
+            $p2->setCellValue('F29', 'Biaya Gaji + Tunjangan Tetap');
+            $p2->setCellValue('P29', '40.000.000,00');
+            $p2->setCellValue('B53', 'Total Operating Expenses');
+            $p2->setCellValue('E58', 'Pendapatan Bunga Bank');
+            $p2->setCellValue('P58', '150.000,00');
+            $p2->setCellValue('E63', 'Pajak Final atas Pendapatan Bunga Bank');
+            $p2->setCellValue('P63', '30.000,00');
+        }, 'PL NOVEMBER 2026.xlsx');
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'abc',
+            'period' => '2026-11',
+            'files' => [
+                new UploadedFile($plPath, 'PL NOVEMBER 2026.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+        @unlink($plPath);
+
+        $res->assertOk()
+            ->assertJsonPath('preview.business_unit_code', 'abc');
+        $this->assertEquals(2575000000.0, $res->json('preview.summary.revenue'));
+        $this->assertEquals(1450000000.0, $res->json('preview.summary.cogs'));
+        $this->assertEquals(104166667.0, $res->json('preview.summary.opex'));
+        $this->assertEquals(150000.0, $res->json('preview.summary.other_income'));
+        $this->assertEquals(30000.0, $res->json('preview.summary.other_expense'));
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'abc',
+            'filename_label' => 'PL NOVEMBER 2026.xlsx',
+            'mode' => 'abc',
+            'records' => $res->json('preview.records'),
+        ])->assertOk();
+
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'abc',
+            'entity_code' => 'ABC_SMG',
+            'period' => '2026-11-01',
+            'account_code' => '5000',
+            'amount' => 650000000,
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'abc',
+            'entity_code' => 'ABC_PKL',
+            'period' => '2026-11-01',
+            'category' => 'opex',
+            'account_code' => '6000-03-002',
+            'amount' => 4166667,
+        ]);
+    }
+
     public function test_database_sync_records_are_not_labeled_sementara_even_when_status_is_running(): void
     {
         GlobalBusinessUnit::firstOrCreate(
