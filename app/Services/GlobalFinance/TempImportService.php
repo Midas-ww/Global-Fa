@@ -81,8 +81,8 @@ class TempImportService
             'abc' => [
                 'code' => 'abc',
                 'business_unit_code' => 'abc',
-                'title' => 'ABC / Heinz (Data Master Depo)',
-                'subtitle' => 'Upload .zip Data Master All Depo, CSV Sales/Return, & opsional file HPP MJSM (.xlsx/.xls)',
+                'title' => 'ABC / Heinz (Data Master, HPP, & PL)',
+                'subtitle' => 'Upload PL NOVEMBER 2026 (.xlsx) untuk P&L lengkap 14 depo + OPEX, atau .zip Data Master & HPP MJSM',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -2891,14 +2891,17 @@ class TempImportService
         $entityTotals = [];
         $hppTotals = [];
         $hppFilenames = [];
+        $exportedPnl = null;
         $seenHashes = [];
         $processedFiles = 0;
 
         $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
+            $targetPeriod,
             $targetYm,
             &$entityTotals,
             &$hppTotals,
             &$hppFilenames,
+            &$exportedPnl,
             &$seenHashes,
             &$processedFiles
         ): void {
@@ -2907,6 +2910,16 @@ class TempImportService
             }
 
             if (in_array($ext, ['xlsx', 'xls', 'xlsm'], true)) {
+                if ($exportedPnl === null) {
+                    $parsedPnl = $this->tryParseAbcExportedPnlSpreadsheet($localPath, $virtualPath, $targetPeriod);
+                    if ($parsedPnl !== null) {
+                        $exportedPnl = $parsedPnl;
+                        $processedFiles++;
+
+                        return;
+                    }
+                }
+
                 if ($this->consumeMjsmHppStream($localPath, $virtualPath, 'abc', $seenHashes, $hppTotals, $hppFilenames)) {
                     $processedFiles++;
                 }
@@ -2976,6 +2989,10 @@ class TempImportService
             }
         });
 
+        if ($exportedPnl !== null) {
+            return $exportedPnl;
+        }
+
         ksort($entityTotals);
         $aggregated = [];
         $filesSummary = [];
@@ -3003,7 +3020,7 @@ class TempImportService
                 return $fallback;
             }
 
-            throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur maupun HPP ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
+            throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur, HPP, maupun PL Export ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
         }
 
         return [
@@ -3016,6 +3033,372 @@ class TempImportService
             'warnings' => $warnings,
             'records' => array_values($aggregated),
         ];
+    }
+
+    /**
+     * Ekstrak laporan P&L export 2 halaman (Page 1 & Page 2) milik 14 Depo ABC (contoh: PL NOVEMBER 2026.xlsx).
+     *
+     * @return array<string, mixed>|null
+     */
+    protected function tryParseAbcExportedPnlSpreadsheet(string $localPath, string $virtualPath, string $targetPeriod): ?array
+    {
+        $base = basename($virtualPath);
+        $upperBase = strtoupper($base);
+        if (str_contains($upperBase, 'CCOD') || str_contains($upperBase, 'BANK') || str_contains($upperBase, 'HPP') || @filesize($localPath) > 5 * 1024 * 1024) {
+            return null;
+        }
+
+        try {
+            $reader = IOFactory::createReaderForFile($localPath);
+            $reader->setReadDataOnly(true);
+            $spreadsheet = $reader->load($localPath);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $coaMap = $this->getAbcExportedPnlCoaMap();
+        $skipLabels = $this->getAbcExportedPnlSkipLabels();
+        $aggregated = [];
+        $filesSummary = [];
+        $matchedDepos = [];
+        $hasOpexOrCogsSummary = false;
+
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $sheetTitle = $sheet->getTitle();
+            $maxRow = min($sheet->getHighestDataRow(), 150);
+            $maxColIdx = min(Coordinate::columnIndexFromString($sheet->getHighestDataColumn()), 60);
+
+            $depoCols = [];
+            for ($r = 1; $r <= min($maxRow, 8); $r++) {
+                $found = [];
+                for ($c = 1; $c <= $maxColIdx; $c++) {
+                    $col = Coordinate::stringFromColumnIndex($c);
+                    $val = $this->normalizeMjsmLabel((string) $sheet->getCell("{$col}{$r}")->getCalculatedValue());
+                    $upperVal = strtoupper($val);
+                    if ($val === '' || in_array($upperVal, ['DESCRIPTION', 'OPERATING REVENUE', 'TOTAL'], true)) {
+                        continue;
+                    }
+                    if (str_contains($upperVal, 'CCOD')) {
+                        return null;
+                    }
+                    $entCode = $this->resolveAbcEntityFromPath($val);
+                    if ($entCode !== 'ABC_HO' || $upperVal === 'HO') {
+                        $found[$col] = ['entity' => $entCode, 'label' => $val];
+                    }
+                }
+                if (count($found) >= 3) {
+                    $depoCols = $found;
+                    break;
+                }
+            }
+
+            if ($depoCols === []) {
+                continue;
+            }
+
+            $depoRowCount = [];
+            foreach ($depoCols as $infoCol) {
+                $matchedDepos[$infoCol['entity']] = true;
+                $depoRowCount[$infoCol['entity']] = 0;
+            }
+
+            for ($r = 1; $r <= $maxRow; $r++) {
+                $label = '';
+                foreach (['A', 'B', 'C', 'D', 'E', 'F', 'G'] as $lblCol) {
+                    $candidate = $this->normalizeMjsmLabel((string) $sheet->getCell("{$lblCol}{$r}")->getCalculatedValue());
+                    if ($candidate !== '') {
+                        $label = $candidate;
+                        break;
+                    }
+                }
+
+                if ($label === '') {
+                    continue;
+                }
+
+                $lowerLabel = strtolower($label);
+                if (in_array($lowerLabel, ['total cost of goods sold', 'total operating expenses'], true)) {
+                    $hasOpexOrCogsSummary = true;
+                }
+                if (isset($skipLabels[$lowerLabel])) {
+                    continue;
+                }
+
+                $meta = $coaMap[$lowerLabel] ?? null;
+                if ($meta === null) {
+                    if (str_starts_with($lowerLabel, 'biaya ')) {
+                        $meta = ['code' => '6000-01-03-999', 'cat' => 'opex', 'name' => $label];
+                    } else {
+                        continue;
+                    }
+                }
+
+                foreach ($depoCols as $col => $infoCol) {
+                    $val = $this->cleanIndonesianNumeric($sheet->getCell("{$col}{$r}")->getCalculatedValue());
+                    if (abs($val) < 0.01) {
+                        continue;
+                    }
+
+                    $entCode = $infoCol['entity'];
+                    $depoRowCount[$entCode]++;
+                    $this->addAggregated(
+                        $aggregated,
+                        'abc',
+                        $entCode,
+                        $targetPeriod,
+                        'pnl',
+                        $meta['cat'],
+                        $meta['code'],
+                        $meta['name'],
+                        $val,
+                        "PL ABC Sementara ({$base} - {$sheetTitle})"
+                    );
+                }
+            }
+
+            $depoNames = array_map(fn (array $item): string => $item['entity'], $depoCols);
+            $filesSummary[] = "{$base} [{$sheetTitle}]: ".count($depoCols).' depo ('.implode(', ', $depoNames).').';
+        }
+
+        if (! $hasOpexOrCogsSummary || empty($aggregated)) {
+            return null;
+        }
+
+        $targetYm = substr($targetPeriod, 0, 7);
+        $info = [
+            'P&L lengkap ABC ('.count($matchedDepos)." depo termasuk Semarang, HPP, Diskon Principal, Klaim Gaji, OPEX, & Lain-lain) dimuat langsung dari {$base} untuk periode {$targetYm}.",
+        ];
+        $warnings = [
+            'Biaya Depresiasi Aset, Biaya Retur BS, HO, & Neraca akhir tetap menunggu laporan Closing resmi.',
+        ];
+
+        $periodHint = $this->extractPeriodFromFilename($base);
+        if ($periodHint !== null && $periodHint !== $targetPeriod) {
+            $hintYm = substr($periodHint, 0, 7);
+            $warnings[] = "Perhatian: Nama file mengindikasikan periode {$hintYm}, sementara Periode Target saat ini diset ke {$targetYm}. Pastikan periode target sudah benar.";
+        }
+
+        return [
+            'mode' => 'abc',
+            'business_unit_code' => 'abc',
+            'period' => $targetPeriod,
+            'date_range' => null,
+            'files_summary' => $filesSummary,
+            'info' => $info,
+            'warnings' => $warnings,
+            'records' => array_values($aggregated),
+        ];
+    }
+
+    /**
+     * Daftar baris judul/subtotal pada export P&L ABC yang harus dilewati agar tidak double-counting.
+     *
+     * @return array<string, true>
+     */
+    protected function getAbcExportedPnlSkipLabels(): array
+    {
+        $labels = [
+            'description',
+            'operating revenue',
+            'pendapatan',
+            'pendapatan dari penjualan',
+            'pendapatan atas diskon principal',
+            'retur dari penjualan',
+            'early bird on invoice revenue',
+            'pendapatan lain dari penjualan',
+            'total operating revenue',
+            'cost of goods sold',
+            'total cost of goods sold',
+            'gross profit',
+            'operating expenses',
+            'biaya operasional & administratif',
+            'biaya operasional dari kas keluar',
+            'biaya gaji & upah',
+            'biaya operasional',
+            'biaya administrasi kantor & lainny',
+            'biaya administrasi kantor & lainnya',
+            'biaya operasinal lainny',
+            'biaya operasional lainny',
+            'biaya operasional lainnya',
+            'biaya depresiasi',
+            'total operating expenses',
+            'income from operation',
+            'other income and expenses',
+            'other income',
+            'pendaptan lain - lain',
+            'pendapatan lain - lain',
+            'total other income',
+            'other expenses',
+            'beban di luar usaha',
+            'total other expenses',
+            'total other income and expenses',
+            'net profit/loss (before tax)',
+            'net profit/loss (after tax)',
+            'final corporate incomet tax',
+            'final corporate income tax',
+        ];
+
+        return array_fill_keys($labels, true);
+    }
+
+    /**
+     * Pemetaan nama akun P&L export ABC ke kode COA dan kategori resmi PT MJSM.
+     *
+     * @return array<string, array{code: string, cat: string, name: string}>
+     */
+    protected function getAbcExportedPnlCoaMap(): array
+    {
+        return [
+            'penjualan reguler' => ['code' => '4000-01-01', 'cat' => 'revenue', 'name' => 'Penjualan Reguler'],
+            'penjualan cordial' => ['code' => '4000-01-02', 'cat' => 'revenue', 'name' => 'Penjualan Cordial'],
+            'retur / revisi reguler' => ['code' => '4000-04-01', 'cat' => 'revenue', 'name' => 'Retur / Revisi Reguler'],
+            'retur / revisi cordial' => ['code' => '4000-04-02', 'cat' => 'revenue', 'name' => 'Retur / Revisi Cordial'],
+            'pendapatan atas diskon principal reguler' => ['code' => '4000-02-01', 'cat' => 'revenue', 'name' => 'Pendapatan atas Diskon Principal Reguler'],
+            'pendapatan atas diskon principal cordial' => ['code' => '4000-02-02', 'cat' => 'revenue', 'name' => 'Pendapatan atas Diskon Principal Cordial'],
+            'pendapatan atas diskon earlybird' => ['code' => '4000-05-01', 'cat' => 'revenue', 'name' => 'Pendapatan atas diskon earlybird'],
+            'grading' => ['code' => '4000-09-01', 'cat' => 'revenue', 'name' => 'Grading'],
+            'pendapatan atas claim gaji sales & spv' => ['code' => '4000-09-02', 'cat' => 'revenue', 'name' => 'Pendapatan atas Claim Gaji Sales & SPV'],
+            'klaim freegood reguler' => ['code' => '4000-03-01', 'cat' => 'revenue', 'name' => 'Klaim FreeGood Reguler'],
+            'klaim freegood cordial' => ['code' => '4000-03-02', 'cat' => 'revenue', 'name' => 'Klaim FreeGood Cordial'],
+            'klaim freegood reguler digantikan barang' => ['code' => '4000-03-03', 'cat' => 'revenue', 'name' => 'Klaim FreeGood Reguler digantikan barang'],
+            'claim thr' => ['code' => '4000-09-03', 'cat' => 'revenue', 'name' => 'Claim THR'],
+            'claim bs allowance 0,5% mt' => ['code' => '4000-09-04', 'cat' => 'revenue', 'name' => 'Claim BS Allowance 0,5% MT'],
+            'claim bs allowance 0,5% all channel' => ['code' => '4000-09-05', 'cat' => 'revenue', 'name' => 'Claim BS Allowance 0,5% ALL Channel'],
+            'pendapatan atas claim insentif' => ['code' => '4000-09-06', 'cat' => 'revenue', 'name' => 'Pendapatan atas Claim Insentif'],
+            'pendapatan atas sppb' => ['code' => '4000-09-07', 'cat' => 'revenue', 'name' => 'Pendapatan Atas SPPB'],
+            'pendapatan atas klaim insentif distributor' => ['code' => '4000-09-08', 'cat' => 'revenue', 'name' => 'Pendapatan atas klaim insentif distributor'],
+            'distributor buying price (cogs)' => ['code' => '5000', 'cat' => 'cogs', 'name' => 'Distributor Buying Price (COGS)'],
+            'selisih to depo' => ['code' => '5001', 'cat' => 'cogs', 'name' => 'Selisih TO depo'],
+            'biaya gaji + tunjangan tetap' => ['code' => '6000-01-01-001', 'cat' => 'opex', 'name' => 'Biaya Gaji + Tunjangan Tetap'],
+            'biaya bpjs' => ['code' => '6000-01-01-002', 'cat' => 'opex', 'name' => 'Biaya BPJS'],
+            'insentif (gaji)' => ['code' => '6000-01-01-003', 'cat' => 'opex', 'name' => 'Insentif (Gaji)'],
+            'biaya uang makan/lembur' => ['code' => '6000-01-01-004', 'cat' => 'opex', 'name' => 'Biaya Uang Makan/Lembur'],
+            'biaya promosi' => ['code' => '6000-01-01-005', 'cat' => 'opex', 'name' => 'Biaya Promosi'],
+            'biaya thr staff & op' => ['code' => '6000-01-01-006', 'cat' => 'opex', 'name' => 'Biaya THR Staff & OP'],
+            'biaya bahan bakar' => ['code' => '6000-01-02-001', 'cat' => 'opex', 'name' => 'Biaya Bahan Bakar'],
+            'biaya perawatan kendaraan/bengkel' => ['code' => '6000-01-02-002', 'cat' => 'opex', 'name' => 'Biaya Perawatan Kendaraan/bengkel'],
+            'biaya parkir' => ['code' => '6000-01-02-003', 'cat' => 'opex', 'name' => 'Biaya Parkir'],
+            'biaya stnk/kir kendaraan' => ['code' => '6000-01-02-004', 'cat' => 'opex', 'name' => 'Biaya STNK/KIR Kendaraan'],
+            'biaya sewa mobil' => ['code' => '6000-01-02-005', 'cat' => 'opex', 'name' => 'Biaya Sewa Mobil'],
+            'biaya perjalanan dinas' => ['code' => '6000-01-02-006', 'cat' => 'opex', 'name' => 'Biaya Perjalanan Dinas'],
+            'biaya asuransi kendaraan' => ['code' => '6000-01-02-007', 'cat' => 'opex', 'name' => 'Biaya Asuransi Kendaraan'],
+            'biaya pemeliharaan & perlengkapan gudang' => ['code' => '6000-01-02-008', 'cat' => 'opex', 'name' => 'Biaya Pemeliharaan & Perlengkapan Gudang'],
+            'biaya perawatan & service mesin & komputer' => ['code' => '6000-01-02-009', 'cat' => 'opex', 'name' => 'Biaya Perawatan & Service Mesin & Komputer'],
+            'biaya bongkar muat barang' => ['code' => '6000-01-02-010', 'cat' => 'opex', 'name' => 'Biaya Bongkar Muat Barang'],
+            'biaya insentif' => ['code' => '6000-01-02-011', 'cat' => 'opex', 'name' => 'Biaya Insentif'],
+            'biaya perlengkapan kantor & alat tulis' => ['code' => '6000-01-03-001', 'cat' => 'opex', 'name' => 'Biaya Perlengkapan Kantor & Alat Tulis'],
+            'biaya administrasi bank' => ['code' => '6000-01-03-002', 'cat' => 'opex', 'name' => 'Biaya Administrasi Bank'],
+            'biaya keperluan dapur & rumah tangga' => ['code' => '6000-01-03-003', 'cat' => 'opex', 'name' => 'Biaya Keperluan Dapur & Rumah Tangga'],
+            'biaya telepon & internet' => ['code' => '6000-01-03-004', 'cat' => 'opex', 'name' => 'Biaya Telepon & Internet'],
+            'biaya listrik & air' => ['code' => '6000-01-03-005', 'cat' => 'opex', 'name' => 'Biaya Listrik & Air'],
+            'biaya kurir & transportasi lokal' => ['code' => '6000-01-03-006', 'cat' => 'opex', 'name' => 'Biaya kurir & transportasi lokal'],
+            'biaya sumbangan' => ['code' => '6000-01-03-007', 'cat' => 'opex', 'name' => 'Biaya Sumbangan'],
+            'biaya pajak' => ['code' => '6000-01-03-008', 'cat' => 'opex', 'name' => 'Biaya Pajak'],
+            'biaya audit' => ['code' => '6000-01-03-009', 'cat' => 'opex', 'name' => 'Biaya Audit'],
+            'biaya jasa profesional' => ['code' => '6000-01-03-010', 'cat' => 'opex', 'name' => 'Biaya Jasa Profesional'],
+            'biaya meeting & entertain' => ['code' => '6000-01-03-011', 'cat' => 'opex', 'name' => 'Biaya Meeting & Entertain'],
+            'biaya kemananan & kebersihan' => ['code' => '6000-01-03-012', 'cat' => 'opex', 'name' => 'Biaya kemananan & Kebersihan'],
+            'biaya sewa gudang' => ['code' => '6000-03-002', 'cat' => 'opex', 'name' => 'Biaya Sewa Gudang'],
+            'biaya lisensi program' => ['code' => '6000-01-03-013', 'cat' => 'opex', 'name' => 'Biaya Lisensi Program'],
+            'biaya lain-lain' => ['code' => '6000-01-03-999', 'cat' => 'opex', 'name' => 'Biaya Lain-Lain'],
+            'biaya bunga bank' => ['code' => '6000-03-003', 'cat' => 'opex', 'name' => 'Biaya Bunga Bank'],
+            'biaya gaji op' => ['code' => '6000-02-01-001', 'cat' => 'opex', 'name' => 'Biaya Gaji OP'],
+            'biaya gaji staff' => ['code' => '6000-02-01-002', 'cat' => 'opex', 'name' => 'Biaya Gaji Staff'],
+            'biaya bersama' => ['code' => '6000-02-02-001', 'cat' => 'opex', 'name' => 'Biaya Bersama'],
+            'insentif kadep' => ['code' => '6000-02-02-002', 'cat' => 'opex', 'name' => 'Insentif Kadep'],
+            'biaya promosi disb (on&off inv)' => ['code' => '6000-03-001', 'cat' => 'opex', 'name' => 'Biaya Promosi DisB (On&Off Inv)'],
+            'biaya retur bs' => ['code' => '6000-03-004', 'cat' => 'opex', 'name' => 'Biaya Retur BS (Laporan Kas/Real)'],
+            'biaya retur bs (laporan kas/real)' => ['code' => '6000-03-004', 'cat' => 'opex', 'name' => 'Biaya Retur BS (Laporan Kas/Real)'],
+            'biaya apraisal bank' => ['code' => '6000-03-005', 'cat' => 'opex', 'name' => 'Biaya Apraisal Bank,dll.'],
+            'biaya apraisal bank,dll.' => ['code' => '6000-03-005', 'cat' => 'opex', 'name' => 'Biaya Apraisal Bank,dll.'],
+            'biaya sewa rumah' => ['code' => '6000-03-006', 'cat' => 'opex', 'name' => 'Biaya Sewa Rumah'],
+            'ho cost prorate' => ['code' => '6000-03-999', 'cat' => 'opex', 'name' => 'HO Cost Prorate'],
+            'biaya depresiasi kendaraan' => ['code' => '7000-01', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Kendaraan'],
+            'biaya depresiasi komputer & aksesories' => ['code' => '7000-02', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Komputer & Aksesories'],
+            'biaya depresiasi peralatan kantor' => ['code' => '7000-03', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Peralatan Kantor'],
+            'biaya depresiasi perawatan & pendirian bangunan' => ['code' => '7000-04', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Perawatan & Pendirian Bangunan'],
+            'biaya depresiasi perawatan & perbaikan & izin kendaraan' => ['code' => '7000-05', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Perawatan & Perbaikan & Izin Kendaraan'],
+            'biaya depresiasi handheld' => ['code' => '7000-06', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Handheld'],
+            'biaya depresiasi peralatan gudang' => ['code' => '7000-07', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Peralatan Gudang'],
+            'biaya depresiasi gedung' => ['code' => '7000-08', 'cat' => 'opex', 'name' => 'Biaya Depresiasi Gedung'],
+            'pendapatan bunga bank' => ['code' => '9000-01', 'cat' => 'other_income', 'name' => 'Pendapatan Bunga Bank'],
+            'pendapatan lain-lain dari heinz abc indonesia' => ['code' => '9000-02', 'cat' => 'other_income', 'name' => 'Pendapatan Lain-Lain dari Heinz ABC Indonesia'],
+            'pendapatan atas bpjs' => ['code' => '9000-03', 'cat' => 'other_income', 'name' => 'Pendapatan atas BPJS'],
+            'pendapatan dari penjualan fa' => ['code' => '9000-04', 'cat' => 'other_income', 'name' => 'Pendapatan Dari Penjualan FA'],
+            'pajak final atas pendapatan bunga bank' => ['code' => '8000-01', 'cat' => 'other_expense', 'name' => 'Pajak Final atas Pendapatan Bunga Bank'],
+            'bukti potong pph claim off invoice ditanggung mjsm' => ['code' => '8000-02', 'cat' => 'other_expense', 'name' => 'Bukti potong pph claim off invoice ditanggung MJSM'],
+            'biaya pajak tahunan perusahaan' => ['code' => '8000-03', 'cat' => 'other_expense', 'name' => 'Biaya Pajak Tahunan Perusahaan'],
+        ];
+    }
+
+    protected function normalizeMjsmLabel(string $raw): string
+    {
+        $replaced = str_replace("\u{00A0}", ' ', $raw);
+
+        return trim((string) preg_replace('/\s+/', ' ', $replaced));
+    }
+
+    protected function cleanIndonesianNumeric(mixed $raw): float
+    {
+        if (is_int($raw) || is_float($raw)) {
+            return (float) $raw;
+        }
+        if ($raw === null || $raw === '') {
+            return 0.0;
+        }
+
+        $str = trim(str_replace(["\u{00A0}", 'Rp', 'rp', ' '], '', (string) $raw));
+        if ($str === '' || $str === '-' || str_starts_with($str, '=')) {
+            return 0.0;
+        }
+
+        $isNeg = false;
+        if (str_starts_with($str, '(') && str_ends_with($str, ')')) {
+            $isNeg = true;
+            $str = substr($str, 1, -1);
+        }
+
+        if (str_contains($str, ',') || preg_match('/^-?\d{1,3}(\.\d{3})+$/', $str) === 1) {
+            $str = str_replace('.', '', $str);
+            $str = str_replace(',', '.', $str);
+        }
+
+        if (! is_numeric($str)) {
+            return 0.0;
+        }
+
+        $val = (float) $str;
+
+        return $isNeg ? -$val : $val;
+    }
+
+    protected function extractPeriodFromFilename(string $filename): ?string
+    {
+        $monthMap = [
+            'JANUARI' => '01', 'JAN' => '01', 'JANUARY' => '01',
+            'FEBRUARI' => '02', 'FEB' => '02', 'FEBRUARY' => '02',
+            'MARET' => '03', 'MAR' => '03', 'MARCH' => '03',
+            'APRIL' => '04', 'APR' => '04',
+            'MEI' => '05', 'MAY' => '05',
+            'JUNI' => '06', 'JUN' => '06', 'JUNE' => '06',
+            'JULI' => '07', 'JUL' => '07', 'JULY' => '07',
+            'AGUSTUS' => '08', 'AGST' => '08', 'AGT' => '08', 'AGU' => '08', 'AUG' => '08',
+            'SEPTEMBER' => '09', 'SEPT' => '09', 'SEP' => '09',
+            'OKTOBER' => '10', 'OKT' => '10', 'OCTOBER' => '10', 'OCT' => '10',
+            'NOVEMBER' => '11', 'NOV' => '11',
+            'DESEMBER' => '12', 'DES' => '12', 'DECEMBER' => '12', 'DEC' => '12',
+        ];
+        $upper = strtoupper($filename);
+        $pattern = '/\b('.implode('|', array_keys($monthMap)).')\s*(\d{2,4})\b/';
+        if (preg_match($pattern, $upper, $m) === 1) {
+            $mo = $monthMap[$m[1]] ?? null;
+            $yr = strlen($m[2]) === 2 ? '20'.$m[2] : $m[2];
+            if ($mo) {
+                return "{$yr}-{$mo}-01";
+            }
+        }
+
+        return null;
     }
 
     /**

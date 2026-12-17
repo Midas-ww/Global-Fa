@@ -562,8 +562,8 @@ const TEMP_MODE_HINTS = {
     },
     abc: {
         multi: true,
-        headline: 'Pilih .zip MJSM Data Master All Depo, CSV mentah, dan/atau HPP MJSM (.xlsx/.xls)',
-        hint: 'Gabung .zip Data Master dengan file HPP MJSM (.xlsx) untuk omset + COGS sekaligus, atau gunakan Template ABC Sementara'
+        headline: 'Pilih PL NOVEMBER 2026 (.xlsx) [P&L lengkap 14 depo + OPEX], atau .zip Data Master & HPP MJSM',
+        hint: 'Jika sudah punya file PL export per depo (seperti PL NOVEMBER 2026.xlsx), cukup upload file itu saja; kalau belum, gabung .zip Data Master + HPP MJSM'
     },
     ccod: {
         multi: true,
