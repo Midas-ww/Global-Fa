@@ -238,10 +238,11 @@ class ExcelIngestionService
             ];
         }
 
-        // 1b. Deteksi File Gabungan MJSM (ABC + CCOD) & Neraca Jan-Sept
+        // 1b. Deteksi File Gabungan MJSM (ABC + CCOD) & Neraca (split ABC/CCOD maupun 1-sheet PL Depo + BS)
         $hasAbcSheets = false;
         $hasCcodSheets = false;
         $hasBsSheets = false;
+        $hasPlDepoSheet = false;
         foreach ($upperSheets as $s) {
             if (str_contains($s, 'ABC')) {
                 $hasAbcSheets = true;
@@ -249,11 +250,16 @@ class ExcelIngestionService
             if (str_contains($s, 'CCOD')) {
                 $hasCcodSheets = true;
             }
-            if (str_contains($s, 'BS')) {
+            if ($s === 'BS' || str_contains($s, 'BS ') || str_contains($s, ' BS')) {
                 $hasBsSheets = true;
             }
+            if (preg_match('/^PL\s+DEPO\b/', $s) === 1) {
+                $hasPlDepoSheet = true;
+            }
         }
-        if ($hasAbcSheets && $hasCcodSheets && $hasBsSheets) {
+        $isCombinedMjsmPl = $hasPlDepoSheet
+            && (str_contains($upperHeader, 'MULTIKARYA') || str_contains($upperHeader, 'PROFIT & LOSS DEPO'));
+        if (($hasAbcSheets && $hasCcodSheets && $hasBsSheets) || $isCombinedMjsmPl) {
             return [
                 'type' => 'mjsm_ccod',
                 'label' => 'PL & BS MJSM+CCOD (PT Mekar Jaya Sentosa Multikarya)',
@@ -707,14 +713,18 @@ class ExcelIngestionService
                     }
                 }
             }
+            // Kasus 2a: Laporan Gabungan PT MJSM (PL Depo ABC+CCOD & BS)
+            elseif ($type === 'mjsm_ccod') {
+                $mjsmPreview = $this->extractMjsmCcodPreviewSummary($spreadsheet);
+                $periods = $mjsmPreview['periods'];
+                $latestPeriod = $mjsmPreview['latest_period'];
+                $estimatedRecords = $mjsmPreview['estimated_records'];
+                $totalRevenueLatest = $mjsmPreview['total_revenue_latest'];
+                $sampleRows = $mjsmPreview['sample_rows'];
+            }
             // Kasus 2: Laporan per Departemen CCOD (PT MJS Multikarya - Profit & Loss by Department)
-            $firstSheet = $spreadsheet->getSheet(0);
-            $r1 = strtoupper((string) $firstSheet->getCell('A1')->getValue().' '.(string) $firstSheet->getCell('B1')->getValue());
-            $r2 = strtoupper((string) $firstSheet->getCell('A2')->getValue().' '.(string) $firstSheet->getCell('B2')->getValue());
-            $r5 = strtoupper((string) $firstSheet->getCell('A5')->getValue().' '.(string) $firstSheet->getCell('B5')->getValue().' '.(string) $firstSheet->getCell('C5')->getValue());
-            $isDeptFile = str_contains($r1, 'MULTIKARYA') || str_contains($r2, 'BY DEPARTMENT') || str_contains($r5, 'CCOD');
-
-            if ($isDeptFile) {
+            elseif ($type === 'ccod') {
+                $firstSheet = $spreadsheet->getSheet(0);
                 $rows = $firstSheet->toArray(null, true, false, true);
                 $periodText = implode(' ', array_filter($rows[3] ?? []));
                 $period = '2026-09-01';
@@ -1622,6 +1632,8 @@ class ExcelIngestionService
             'CCOD MGL' => ['code' => 'CCOD_MGL',  'name' => 'CCOD Magelang', 'location' => 'Magelang'],
             'CCOD STG' => ['code' => 'CCOD_SLT',  'name' => 'CCOD Salatiga', 'location' => 'Salatiga'],
             'CCOD CRB' => ['code' => 'CCOD_CRB',  'name' => 'CCOD Cirebon', 'location' => 'Cirebon'],
+            'CCOD JTW' => ['code' => 'CCOD_JTW',  'name' => 'CCOD Jatiwangi', 'location' => 'Jatiwangi'],
+            'CCOD KNG' => ['code' => 'CCOD_KNG',  'name' => 'CCOD Kuningan', 'location' => 'Kuningan'],
             'CCOD LSG' => ['code' => 'CCOD_LSR',  'name' => 'CCOD Losarang', 'location' => 'Losarang'],
             'HO' => ['code' => 'CCOD_HO',   'name' => 'Head Office (CCOD)', 'location' => 'Semarang'],
         ];
@@ -1677,151 +1689,353 @@ class ExcelIngestionService
         ];
 
         $totalRecordsInserted = 0;
-        $sourceFilename = $filename ?: basename($filePath);
+        $abcRecordsCount = 0;
+        $ccodRecordsCount = 0;
+        $prorateCount = 0;
+        $processedPeriods = [];
+        $processedSheets = [];
 
+        // 1. Proses sheet format Jan-Sept 2026 (ABC, CCOD, BS terpisah per sheet)
         foreach ($monthMap as $mKey => $cfg) {
             $period = $cfg['period'];
 
-            // 1. PL ABC
             $sheetABC = $spreadsheet->getSheetByName($cfg['abc']);
             if ($sheetABC) {
-                $totalRecordsInserted += $this->ingestMjsmPnlSheet(
+                $processedSheets[$sheetABC->getTitle()] = true;
+                $res = $this->ingestMjsmPnlColumns(
                     $sheetABC,
-                    'abc',
-                    $abcEntities,
+                    $this->resolveMjsmColumnTargets($sheetABC, 'abc', $abcEntities, $ccodEntities, $buCcod->id, $sortOrder),
+                    ['abc'],
                     $period,
                     "PL Depo ABC {$mKey} - {$cfg['abc']}"
                 );
+                $totalRecordsInserted += $res['total'];
+                $abcRecordsCount += $res['by_unit']['abc'] ?? 0;
+                $prorateCount += $res['prorate_count'];
+                $processedPeriods[] = $period;
             }
 
-            // 2. PL CCOD
             $sheetCCOD = $spreadsheet->getSheetByName($cfg['ccod']);
             if ($sheetCCOD) {
-                $totalRecordsInserted += $this->ingestMjsmPnlSheet(
+                $processedSheets[$sheetCCOD->getTitle()] = true;
+                $res = $this->ingestMjsmPnlColumns(
                     $sheetCCOD,
-                    'ccod',
-                    $ccodEntities,
+                    $this->resolveMjsmColumnTargets($sheetCCOD, 'ccod', $abcEntities, $ccodEntities, $buCcod->id, $sortOrder),
+                    ['ccod'],
                     $period,
                     "PL Depo CCOD {$mKey} - {$cfg['ccod']}"
                 );
+                $totalRecordsInserted += $res['total'];
+                $ccodRecordsCount += $res['by_unit']['ccod'] ?? 0;
+                $prorateCount += $res['prorate_count'];
+                $processedPeriods[] = $period;
             }
 
-            // 3. BS Gabungan PT MJSM
             $sheetBS = $spreadsheet->getSheetByName($cfg['bs']);
             if ($sheetBS) {
-                GlobalFinancialRecord::where('entity_code', 'MJSM')
-                    ->where('period', $period)
-                    ->where('report_type', 'balance_sheet')
-                    ->delete();
-                GlobalFinancialRecord::where('business_unit_code', 'abc')
-                    ->where('period', $period)
-                    ->where('report_type', 'balance_sheet')
-                    ->delete();
-
-                $batchBS = [];
-                for ($r = 6; $r <= 16; $r++) {
-                    // Aktiva
-                    $descA = trim((string) $sheetBS->getCell("C{$r}")->getValue());
-                    $valA = $sheetBS->getCell("D{$r}")->getCalculatedValue();
-                    $keyA = strtolower($descA);
-
-                    if ($descA !== '' && isset($bsAccountConfig[$keyA]) && is_numeric($valA) && (float) $valA != 0) {
-                        $conf = $bsAccountConfig[$keyA];
-                        $batchBS[] = [
-                            'business_unit_code' => 'abc',
-                            'entity_code' => 'MJSM',
-                            'period' => $period,
-                            'report_type' => 'balance_sheet',
-                            'category' => $conf['cat'],
-                            'sub_category' => $conf['sub'],
-                            'account_code' => $conf['code'],
-                            'account_name' => $descA,
-                            'amount' => (float) $valA,
-                            'status' => 'final',
-                            'source_type' => 'excel_upload',
-                            'notes' => "Neraca Gabungan PT MJSM {$mKey} - {$cfg['bs']}",
-                            'created_at' => now(),
-                            'updated_at' => now(),
-                        ];
-                    }
-
-                    // Passiva
-                    $descP = trim((string) $sheetBS->getCell("H{$r}")->getValue());
-                    $valP = $sheetBS->getCell("I{$r}")->getCalculatedValue();
-                    $keyP = strtolower($descP);
-
-                    if ($descP !== '' && isset($bsAccountConfig[$keyP]) && is_numeric($valP) && (float) $valP != 0) {
-                        $conf = $bsAccountConfig[$keyP];
-                        $batchBS[] = [
-                            'business_unit_code' => 'abc',
-                            'entity_code' => 'MJSM',
-                            'period' => $period,
-                            'report_type' => 'balance_sheet',
-                            'category' => $conf['cat'],
-                            'sub_category' => $conf['sub'],
-                            'account_code' => $conf['code'],
-                            'account_name' => $descP,
-                            'amount' => (float) $valP,
-                            'status' => 'final',
-                            'source_type' => 'excel_upload',
-                            'notes' => "Neraca Gabungan PT MJSM {$mKey} - {$cfg['bs']}",
-                            'created_at' => now(),
-                            'updated_at' => now(),
-                        ];
-                    }
-                }
-
-                if (! empty($batchBS)) {
-                    GlobalFinancialRecord::insert($batchBS);
-                    $totalRecordsInserted += count($batchBS);
-                }
+                $processedSheets[$sheetBS->getTitle()] = true;
+                $bsInserted = $this->ingestMjsmBsSheet($sheetBS, $period, $bsAccountConfig, "Neraca Gabungan PT MJSM {$mKey} - {$cfg['bs']}");
+                $totalRecordsInserted += $bsInserted;
+                $abcRecordsCount += $bsInserted;
+                $processedPeriods[] = $period;
             }
         }
+
+        // 2. Proses sheet dinamis (Oct+ format gabungan 1-sheet PL Depo + BS, maupun sheet split bulan baru)
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $sheetTitle = $sheet->getTitle();
+            if (isset($processedSheets[$sheetTitle])) {
+                continue;
+            }
+            $upperTitle = strtoupper(trim($sheetTitle));
+
+            if (preg_match('/^PL\s+DEPO\b/i', $upperTitle) === 1) {
+                $processedSheets[$sheetTitle] = true;
+                $period = $this->resolveMjsmSheetPeriod($sheet, $sheetTitle);
+                if (! $period) {
+                    continue;
+                }
+
+                $isExplicitAbc = preg_match('/\bABC$/i', $upperTitle) === 1;
+                $isExplicitCcod = preg_match('/\bCCOD$/i', $upperTitle) === 1;
+                $mode = $isExplicitAbc ? 'abc' : ($isExplicitCcod ? 'ccod' : 'combined');
+                $unitsToReset = $mode === 'combined' ? ['abc', 'ccod'] : [$mode];
+
+                $res = $this->ingestMjsmPnlColumns(
+                    $sheet,
+                    $this->resolveMjsmColumnTargets($sheet, $mode, $abcEntities, $ccodEntities, $buCcod->id, $sortOrder),
+                    $unitsToReset,
+                    $period,
+                    "PL Depo {$sheetTitle}"
+                );
+                $totalRecordsInserted += $res['total'];
+                $abcRecordsCount += $res['by_unit']['abc'] ?? 0;
+                $ccodRecordsCount += $res['by_unit']['ccod'] ?? 0;
+                $prorateCount += $res['prorate_count'];
+                $processedPeriods[] = $period;
+            } elseif ($upperTitle === 'BS' || preg_match('/^BS\b/i', $upperTitle) === 1) {
+                $processedSheets[$sheetTitle] = true;
+                $bsPeriod = $this->resolveMjsmBsPeriod($sheet, $sheetTitle, $processedPeriods);
+                if (! $bsPeriod) {
+                    continue;
+                }
+
+                $bsInserted = $this->ingestMjsmBsSheet($sheet, $bsPeriod, $bsAccountConfig, "Neraca Gabungan PT MJSM - {$sheetTitle}");
+                $totalRecordsInserted += $bsInserted;
+                $abcRecordsCount += $bsInserted;
+                $processedPeriods[] = $bsPeriod;
+            }
+        }
+
+        $uniquePeriods = array_values(array_unique($processedPeriods));
+        sort($uniquePeriods);
 
         return [
             'success' => true,
             'business_unit' => 'abc',
             'records_inserted' => $totalRecordsInserted,
-            'periods_count' => count($monthMap),
+            'periods_count' => count($uniquePeriods),
+            'periods' => $uniquePeriods,
+            'prorate_count' => $prorateCount,
+            'units_processed' => array_filter([
+                'abc' => $abcRecordsCount > 0 ? ['records_inserted' => $abcRecordsCount] : null,
+                'ccod' => $ccodRecordsCount > 0 ? ['records_inserted' => $ccodRecordsCount] : null,
+            ]),
         ];
     }
 
     /**
-     * Proses satu sheet P&L bulanan PT MJSM (ABC atau CCOD), termasuk baris HO Cost Prorate tanpa kode akun di kolom A.
+     * Ekstrak ringkasan pratinjau untuk file gabungan PT MJSM (format split ABC/CCOD maupun 1-sheet PL Depo + BS).
      *
-     * @param  array<string, array{code: string, name: string, location: string}>  $entityMap
+     * @return array{periods: array<int, string>, latest_period: ?string, estimated_records: int, total_revenue_latest: float, sample_rows: array<int, array<string, mixed>>}
      */
-    protected function ingestMjsmPnlSheet(
-        Worksheet $sheet,
-        string $buCode,
-        array $entityMap,
-        string $period,
-        string $notes
-    ): int {
-        $colDepo = [];
-        $highestCol = Coordinate::columnIndexFromString($sheet->getHighestColumn());
-        for ($c = 1; $c <= $highestCol; $c++) {
-            $colLetter = Coordinate::stringFromColumnIndex($c);
-            $header = trim((string) $sheet->getCell("{$colLetter}6")->getValue());
-            if (isset($entityMap[$header])) {
-                $colDepo[$colLetter] = $entityMap[$header]['code'];
+    protected function extractMjsmCcodPreviewSummary(Spreadsheet $spreadsheet): array
+    {
+        $periods = [];
+        $plSheetsByPeriod = [];
+        $bsCount = 0;
+
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $title = $sheet->getTitle();
+            $upperTitle = strtoupper(trim($title));
+
+            if (preg_match('/^PL\s+DEPO\b/i', $upperTitle) === 1) {
+                $p = $this->resolveMjsmSheetPeriod($sheet, $title);
+                if ($p) {
+                    $periods[] = $p;
+                    $plSheetsByPeriod[$p][] = $sheet;
+                }
+            } elseif ($upperTitle === 'BS' || preg_match('/^BS\b/i', $upperTitle) === 1) {
+                $bsCount++;
+                $p = $this->resolveMjsmBsPeriod($sheet, $title, $periods);
+                if ($p) {
+                    $periods[] = $p;
+                }
             }
         }
 
-        GlobalFinancialRecord::where('business_unit_code', $buCode)
-            ->where('period', $period)
-            ->where('report_type', 'pnl')
-            ->delete();
+        $uniquePeriods = array_values(array_unique($periods));
+        sort($uniquePeriods);
+        $latestPeriod = $uniquePeriods !== [] ? end($uniquePeriods) : null;
+
+        $totalRevenueLatest = 0.0;
+        $sampleRows = [];
+        $estimatedRecords = $bsCount * 16;
+
+        foreach ($plSheetsByPeriod as $p => $sheetsForPeriod) {
+            foreach ($sheetsForPeriod as $sheet) {
+                $depoCols = [];
+                $highestCol = min(Coordinate::columnIndexFromString($sheet->getHighestDataColumn()), 50);
+                for ($c = 1; $c <= $highestCol; $c++) {
+                    $colLetter = Coordinate::stringFromColumnIndex($c);
+                    $header = trim((string) $this->getSafeCalculatedValue($sheet->getCell("{$colLetter}6")));
+                    if ($header !== '' && strtoupper($header) !== 'TOTAL') {
+                        $depoCols[] = $colLetter;
+                    }
+                }
+
+                $maxRow = min($sheet->getHighestDataRow(), 200);
+                for ($r = 7; $r <= $maxRow; $r++) {
+                    $accCode = trim((string) $this->getSafeCalculatedValue($sheet->getCell("A{$r}")));
+                    $descE = trim((string) $this->getSafeCalculatedValue($sheet->getCell("E{$r}")));
+                    if ($accCode === '' && stripos($descE, 'HO Cost Prorate') !== false) {
+                        $accCode = '6000-03-999';
+                    }
+                    if ($accCode === '' || stripos($accCode, 'Total') !== false) {
+                        continue;
+                    }
+
+                    $rowSum = 0.0;
+                    $nonZeroCols = 0;
+                    foreach ($depoCols as $colLetter) {
+                        $v = (float) $this->getSafeCalculatedValue($sheet->getCell("{$colLetter}{$r}"));
+                        if ($v != 0.0) {
+                            $nonZeroCols++;
+                            $rowSum += $v;
+                        }
+                    }
+                    $estimatedRecords += $nonZeroCols;
+
+                    if ($p === $latestPeriod) {
+                        if (str_starts_with($accCode, '4000')) {
+                            $totalRevenueLatest += $rowSum;
+                        }
+                        if (count($sampleRows) < 5 && $rowSum != 0.0) {
+                            $desc = $descE ?: trim((string) $this->getSafeCalculatedValue($sheet->getCell("D{$r}"))) ?: trim((string) $this->getSafeCalculatedValue($sheet->getCell("C{$r}")));
+                            $sampleRows[] = [
+                                'code' => $accCode,
+                                'name' => $desc ?: $accCode,
+                                'amount' => $rowSum,
+                                'formatted_amount' => 'Rp '.number_format($rowSum, 0, ',', '.'),
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+
+        return [
+            'periods' => $uniquePeriods,
+            'latest_period' => $latestPeriod,
+            'estimated_records' => $estimatedRecords,
+            'total_revenue_latest' => $totalRevenueLatest,
+            'sample_rows' => $sampleRows,
+        ];
+    }
+
+    /**
+     * Tentukan periode YYYY-MM-01 dari sheet PL Depo MJSM (judul sheet maupun header baris 3 / 5).
+     */
+    protected function resolveMjsmSheetPeriod(Worksheet $sheet, string $sheetTitle): ?string
+    {
+        $probe = $sheetTitle;
+        for ($r = 1; $r <= 5; $r++) {
+            foreach (['C', 'F', 'I'] as $col) {
+                $val = trim((string) $this->getSafeCalculatedValue($sheet->getCell("{$col}{$r}")));
+                if ($val !== '') {
+                    $probe .= ' '.$val;
+                }
+            }
+        }
+
+        return $this->extractPeriodFromSheetOrHeader($probe);
+    }
+
+    /**
+     * Tentukan periode YYYY-MM-01 dari sheet Neraca BS MJSM.
+     *
+     * @param  array<int, string>  $fallbackPeriods
+     */
+    protected function resolveMjsmBsPeriod(Worksheet $sheetBS, string $sheetTitle, array $fallbackPeriods): ?string
+    {
+        $probe = $sheetTitle;
+        foreach (['A3', 'B3', 'C3', 'D3'] as $coord) {
+            $val = trim((string) $this->getSafeCalculatedValue($sheetBS->getCell($coord)));
+            if ($val !== '') {
+                $probe .= ' '.$val;
+            }
+        }
+
+        return $this->extractPeriodFromSheetOrHeader($probe) ?? ($fallbackPeriods[0] ?? null);
+    }
+
+    /**
+     * Petakan setiap kolom depo pada sheet P&L MJSM ke pasangan business_unit_code dan entity_code.
+     *
+     * @param  array<string, array{code: string, name: string, location: string}>  $abcEntities
+     * @param  array<string, array{code: string, name: string, location: string}>  $ccodEntities
+     * @return array<string, array{unit: string, entity: string}>
+     */
+    protected function resolveMjsmColumnTargets(
+        Worksheet $sheet,
+        string $mode,
+        array $abcEntities,
+        array $ccodEntities,
+        int $ccodBuId,
+        int &$sortOrder
+    ): array {
+        $targets = [];
+        $highestCol = min(Coordinate::columnIndexFromString($sheet->getHighestDataColumn()), 50);
+
+        for ($c = 1; $c <= $highestCol; $c++) {
+            $colLetter = Coordinate::stringFromColumnIndex($c);
+            $header = trim((string) $this->getSafeCalculatedValue($sheet->getCell("{$colLetter}6")));
+            if ($header === '' || strtoupper($header) === 'TOTAL') {
+                continue;
+            }
+
+            if ($mode === 'abc') {
+                if (isset($abcEntities[$header])) {
+                    $targets[$colLetter] = ['unit' => 'abc', 'entity' => $abcEntities[$header]['code']];
+                }
+            } elseif ($mode === 'ccod') {
+                if (isset($ccodEntities[$header])) {
+                    $targets[$colLetter] = ['unit' => 'ccod', 'entity' => $ccodEntities[$header]['code']];
+                }
+            } else {
+                // Combined sheet: ABC depos + HO -> 'abc', CCOD depos -> 'ccod' (hindari duplikasi HO)
+                if (isset($abcEntities[$header])) {
+                    $targets[$colLetter] = ['unit' => 'abc', 'entity' => $abcEntities[$header]['code']];
+                } elseif (isset($ccodEntities[$header])) {
+                    $targets[$colLetter] = ['unit' => 'ccod', 'entity' => $ccodEntities[$header]['code']];
+                } elseif (str_starts_with(strtoupper($header), 'CCOD ')) {
+                    $entCode = strtoupper(str_replace(['CCOD ', ' '], ['CCOD_', '_'], $header));
+                    GlobalEntity::updateOrCreate(
+                        ['code' => $entCode],
+                        [
+                            'business_unit_id' => $ccodBuId,
+                            'name' => $header,
+                            'location' => trim(substr($header, 5)),
+                            'sort_order' => $sortOrder++,
+                            'is_active' => true,
+                        ]
+                    );
+                    $targets[$colLetter] = ['unit' => 'ccod', 'entity' => $entCode];
+                }
+            }
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Proses baris akun P&L pada satu sheet PT MJSM ke unit dan entitas targetnya.
+     *
+     * @param  array<string, array{unit: string, entity: string}>  $columnTargets
+     * @param  array<int, string>  $unitsToReset
+     * @return array{total: int, by_unit: array<string, int>, prorate_count: int}
+     */
+    protected function ingestMjsmPnlColumns(
+        Worksheet $sheet,
+        array $columnTargets,
+        array $unitsToReset,
+        string $period,
+        string $notes
+    ): array {
+        foreach ($unitsToReset as $unitCode) {
+            GlobalFinancialRecord::where('business_unit_code', $unitCode)
+                ->where('period', $period)
+                ->where('report_type', 'pnl')
+                ->delete();
+        }
+
+        if ($columnTargets === []) {
+            return ['total' => 0, 'by_unit' => [], 'prorate_count' => 0];
+        }
 
         $batch = [];
         $inserted = 0;
+        $byUnit = [];
+        $prorateCount = 0;
         $now = now();
+        $maxRow = min($sheet->getHighestDataRow(), 200);
 
-        for ($r = 7; $r <= 112; $r++) {
-            $accCode = trim((string) $sheet->getCell("A{$r}")->getValue());
-            $descE = trim((string) $sheet->getCell("E{$r}")->getValue());
+        for ($r = 7; $r <= $maxRow; $r++) {
+            $accCode = trim((string) $this->getSafeCalculatedValue($sheet->getCell("A{$r}")));
+            $descE = trim((string) $this->getSafeCalculatedValue($sheet->getCell("E{$r}")));
 
-            if ($accCode === '' && stripos($descE, 'HO Cost Prorate') !== false) {
+            $isProrate = $accCode === '' && stripos($descE, 'HO Cost Prorate') !== false;
+            if ($isProrate) {
                 $accCode = '6000-03-999';
             }
 
@@ -1831,7 +2045,7 @@ class ExcelIngestionService
 
             $desc = '';
             foreach (['E', 'D', 'C', 'B'] as $cDesc) {
-                $v = trim((string) $sheet->getCell("{$cDesc}{$r}")->getValue());
+                $v = trim((string) $this->getSafeCalculatedValue($sheet->getCell("{$cDesc}{$r}")));
                 if ($v !== '') {
                     $desc = $v;
                     break;
@@ -1854,15 +2068,21 @@ class ExcelIngestionService
                 $cat = 'other_income';
             }
 
-            foreach ($colDepo as $col => $entCode) {
-                $val = (float) $sheet->getCell("{$col}{$r}")->getValue();
+            foreach ($columnTargets as $col => $target) {
+                $val = (float) $this->getSafeCalculatedValue($sheet->getCell("{$col}{$r}"));
                 if ($val == 0) {
                     continue;
                 }
 
+                $unitCode = $target['unit'];
+                $byUnit[$unitCode] = ($byUnit[$unitCode] ?? 0) + 1;
+                if ($isProrate) {
+                    $prorateCount++;
+                }
+
                 $batch[] = [
-                    'business_unit_code' => $buCode,
-                    'entity_code' => $entCode,
+                    'business_unit_code' => $unitCode,
+                    'entity_code' => $target['entity'],
                     'period' => $period,
                     'report_type' => 'pnl',
                     'category' => $cat,
@@ -1890,7 +2110,119 @@ class ExcelIngestionService
             $inserted += count($batch);
         }
 
-        return $inserted;
+        return [
+            'total' => $inserted,
+            'by_unit' => $byUnit,
+            'prorate_count' => $prorateCount,
+        ];
+    }
+
+    /**
+     * Proses satu sheet Neraca Gabungan PT MJSM ke entitas MJSM (unit abc).
+     *
+     * @param  array<string, array{cat: string, sub: string, code: string}>  $bsAccountConfig
+     */
+    protected function ingestMjsmBsSheet(
+        Worksheet $sheetBS,
+        string $period,
+        array $bsAccountConfig,
+        string $notes
+    ): int {
+        GlobalFinancialRecord::where('entity_code', 'MJSM')
+            ->where('period', $period)
+            ->where('report_type', 'balance_sheet')
+            ->delete();
+        GlobalFinancialRecord::where('business_unit_code', 'abc')
+            ->where('period', $period)
+            ->where('report_type', 'balance_sheet')
+            ->delete();
+
+        $batchBS = [];
+        $now = now();
+        for ($r = 6; $r <= 20; $r++) {
+            $descA = trim((string) $this->getSafeCalculatedValue($sheetBS->getCell("C{$r}")));
+            $valA = $this->getSafeCalculatedValue($sheetBS->getCell("D{$r}"));
+            $keyA = strtolower($descA);
+
+            if ($descA !== '' && isset($bsAccountConfig[$keyA]) && is_numeric($valA) && (float) $valA != 0) {
+                $conf = $bsAccountConfig[$keyA];
+                $batchBS[] = [
+                    'business_unit_code' => 'abc',
+                    'entity_code' => 'MJSM',
+                    'period' => $period,
+                    'report_type' => 'balance_sheet',
+                    'category' => $conf['cat'],
+                    'sub_category' => $conf['sub'],
+                    'account_code' => $conf['code'],
+                    'account_name' => $descA,
+                    'amount' => (float) $valA,
+                    'status' => 'final',
+                    'source_type' => 'excel_upload',
+                    'notes' => $notes,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+
+            $descP = trim((string) $this->getSafeCalculatedValue($sheetBS->getCell("H{$r}")));
+            $valP = $this->getSafeCalculatedValue($sheetBS->getCell("I{$r}"));
+            $keyP = strtolower($descP);
+
+            if ($descP !== '' && isset($bsAccountConfig[$keyP]) && is_numeric($valP) && (float) $valP != 0) {
+                $conf = $bsAccountConfig[$keyP];
+                $batchBS[] = [
+                    'business_unit_code' => 'abc',
+                    'entity_code' => 'MJSM',
+                    'period' => $period,
+                    'report_type' => 'balance_sheet',
+                    'category' => $conf['cat'],
+                    'sub_category' => $conf['sub'],
+                    'account_code' => $conf['code'],
+                    'account_name' => $descP,
+                    'amount' => (float) $valP,
+                    'status' => 'final',
+                    'source_type' => 'excel_upload',
+                    'notes' => $notes,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+        }
+
+        if (! empty($batchBS)) {
+            GlobalFinancialRecord::insert($batchBS);
+
+            return count($batchBS);
+        }
+
+        return 0;
+    }
+
+    /**
+     * Proses satu sheet P&L bulanan PT MJSM (ABC atau CCOD), termasuk baris HO Cost Prorate tanpa kode akun di kolom A.
+     *
+     * @param  array<string, array{code: string, name: string, location: string}>  $entityMap
+     */
+    protected function ingestMjsmPnlSheet(
+        Worksheet $sheet,
+        string $buCode,
+        array $entityMap,
+        string $period,
+        string $notes
+    ): int {
+        $columnTargets = [];
+        $highestCol = min(Coordinate::columnIndexFromString($sheet->getHighestDataColumn()), 50);
+        for ($c = 1; $c <= $highestCol; $c++) {
+            $colLetter = Coordinate::stringFromColumnIndex($c);
+            $header = trim((string) $this->getSafeCalculatedValue($sheet->getCell("{$colLetter}6")));
+            if (isset($entityMap[$header])) {
+                $columnTargets[$colLetter] = ['unit' => $buCode, 'entity' => $entityMap[$header]['code']];
+            }
+        }
+
+        $res = $this->ingestMjsmPnlColumns($sheet, $columnTargets, [$buCode], $period, $notes);
+
+        return $res['total'];
     }
 
     /**
@@ -3170,12 +3502,14 @@ class ExcelIngestionService
         $monthMap = [
             'JAN' => '01', 'FEB' => '02', 'MAR' => '03', 'APR' => '04',
             'MEI' => '05', 'MAY' => '05', 'JUN' => '06', 'JUL' => '07',
-            'AGU' => '08', 'AUG' => '08', 'SEP' => '09', 'OKT' => '10',
-            'OCT' => '10', 'NOV' => '11', 'DES' => '12', 'DEC' => '12',
+            'AGU' => '08', 'AUG' => '08', 'AGT' => '08', 'AGS' => '08',
+            'SEP' => '09', 'OKT' => '10', 'OCT' => '10',
+            'NOV' => '11', 'DES' => '12', 'DEC' => '12',
         ];
         $upper = strtoupper($text);
-        if (preg_match('/(JAN|FEB|MAR|APR|MEI|MAY|JUN|JUL|AGU|AUG|SEP|OKT|OCT|NOV|DES|DEC)[A-Z]*\s*(\d{2,4})/i', $upper, $matches)) {
-            $m = $monthMap[substr($matches[1], 0, 3)] ?? null;
+        if (preg_match('/(JAN|FEB|MAR|APR|MEI|MAY|JUN|JUL|AGU|AUG|AGST|AGT|AGS|SEP|OKT|OCT|NOV|DES|DEC)[A-Z]*\s*(\d{2,4})/i', $upper, $matches)) {
+            $key = strtoupper($matches[1]);
+            $m = $monthMap[$key] ?? ($monthMap[substr($key, 0, 3)] ?? null);
             $y = $matches[2];
             if (strlen($y) === 2) {
                 $y = '20'.$y;
@@ -3257,9 +3591,10 @@ class ExcelIngestionService
                 }
             }
 
-            // 4. Jika ada file MJSM (ABC + CCOD)
+            // 4. Jika ada file MJSM (ABC + CCOD) baik terpisah maupun gabungan PL Depo + BS
             $hasAbcSheets = false;
             $hasCcodSheets = false;
+            $hasPlDepoSheet = false;
             foreach ($upperSheets as $s) {
                 if (str_contains($s, 'ABC')) {
                     $hasAbcSheets = true;
@@ -3267,8 +3602,11 @@ class ExcelIngestionService
                 if (str_contains($s, 'CCOD')) {
                     $hasCcodSheets = true;
                 }
+                if (preg_match('/^PL\s+DEPO\b/', $s) === 1) {
+                    $hasPlDepoSheet = true;
+                }
             }
-            if ($hasAbcSheets && $hasCcodSheets) {
+            if (($hasAbcSheets && $hasCcodSheets) || ($hasPlDepoSheet && ($this->detectFileType($filePath)['type'] ?? '') === 'mjsm_ccod')) {
                 $resMjsm = $this->ingestMjsmCcodFile($filePath, $filename);
                 $totalInserted += $resMjsm['records_inserted'];
                 $unitsSummary['mjsm_ccod'] = $resMjsm;
