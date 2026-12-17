@@ -13,6 +13,7 @@ use App\Services\GlobalFinance\TempImportService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Writer\Xls;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use Tests\TestCase;
 
@@ -890,6 +891,85 @@ class TempImportTest extends TestCase
             ->assertJsonPath('preview.mode', 'abc')
             ->assertJsonPath('preview.business_unit_code', 'abc');
         $this->assertEquals(2500000.0, $resAbc->json('preview.summary.revenue'));
+    }
+
+    public function test_abc_and_ccod_master_preview_and_commit_support_horizontal_hpp_files(): void
+    {
+        $salesCsvHdr = "outlet_code,invoice_number,invoice_date,invoice_status,earnings_before_tax\n";
+        $abcZipPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('abc_hpp_').'.zip';
+        $zAbc = new \ZipArchive;
+        $zAbc->open($abcZipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        $zAbc->addFromString('2026 11 MJSM Data Master All Depo/SMG/sales inv smg.csv', $salesCsvHdr."O1,INV-1,2026-11-10,Delivered,1500000\n");
+        $zAbc->addFromString('2026 11 MJSM Data Master All Depo/BJR/sales inv bjr.csv', $salesCsvHdr."O2,INV-2,2026-11-12,Delivered,500000\n");
+        $zAbc->close();
+
+        $hppAbcPath = $this->createTempXlsx(function (Spreadsheet $ss): void {
+            $ws = $ss->getActiveSheet();
+            $ws->fromArray(['GL Account No.', null, 'Description', 'Tegal', 'Banjar'], null, 'A1');
+            $ws->fromArray(['5.000,00', null, 'Distributor Buying Price (COGS)', 900000, 400000], null, 'A2');
+            $ws->setCellValue('A3', 'Page 2 of 2');
+        }, 'HPP MJSM Nov 26.xlsx');
+
+        $resAbc = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'abc',
+            'period' => '2026-11',
+            'files' => [
+                new UploadedFile($abcZipPath, '2026 11 MJSM Data Master All Depo.zip', 'application/zip', null, true),
+                new UploadedFile($hppAbcPath, 'HPP MJSM Nov 26.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', null, true),
+            ],
+        ]);
+        @unlink($abcZipPath);
+        @unlink($hppAbcPath);
+
+        $resAbc->assertOk()
+            ->assertJsonPath('preview.business_unit_code', 'abc');
+        $this->assertEquals(2000000.0, $resAbc->json('preview.summary.revenue'));
+        $this->assertEquals(1300000.0, $resAbc->json('preview.summary.cogs'));
+        $this->assertStringContainsString('ABC_SMG', implode(' ', $resAbc->json('preview.warnings')));
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'abc',
+            'filename_label' => '2026 11 MJSM Data Master All Depo.zip + HPP MJSM Nov 26.xlsx',
+            'mode' => 'abc',
+            'records' => $resAbc->json('preview.records'),
+        ])->assertOk();
+
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'abc',
+            'entity_code' => 'ABC_BJR',
+            'period' => '2026-11-01',
+            'category' => 'cogs',
+            'account_code' => '5000',
+            'amount' => 400000,
+        ]);
+
+        // CCOD: Sales CSV + HPP format .xls binary
+        $ccodCsvHdr = '"Distributor Code","Distributor Name","Invoice Number","Invoice Date","Invoice Cancel Reason","Transaction Type","Outlet Code","Outlet Name","Article Code","Article Name","Article Total Discount","Article Total Amount"'."\n";
+        $ccodCsvPath = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('ccod_s_').'.csv';
+        file_put_contents($ccodCsvPath, $ccodCsvHdr.'"7301","CCOD PATI","C-1","10-Nov-2026","Not Cancelled","Sales Invoice","O1","TOKO","A1","ITEM","0","1110000"'."\n");
+
+        $ssCcodHpp = new Spreadsheet;
+        $wsC = $ssCcodHpp->getActiveSheet();
+        $wsC->fromArray(['GL Account No.', 'Description', 'CCOD PATI', 'CCOD Salatiga'], null, 'A1');
+        $wsC->fromArray([5000, 'Distributor Buying Price (COGS)', 750000, 250000], null, 'A2');
+        $hppCcodXls = sys_get_temp_dir().DIRECTORY_SEPARATOR.uniqid('hpp_ccod_').'.xls';
+        (new Xls($ssCcodHpp))->save($hppCcodXls);
+
+        $resCcod = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'ccod',
+            'period' => '2026-11',
+            'files' => [
+                new UploadedFile($ccodCsvPath, 'Sales Invoice CCOD PATI Nov 26.csv', 'text/csv', null, true),
+                new UploadedFile($hppCcodXls, 'HPP CCOD Nov 26.xls', 'application/vnd.ms-excel', null, true),
+            ],
+        ]);
+        @unlink($ccodCsvPath);
+        @unlink($hppCcodXls);
+
+        $resCcod->assertOk()
+            ->assertJsonPath('preview.business_unit_code', 'ccod');
+        $this->assertEquals(1000000.0, $resCcod->json('preview.summary.revenue'));
+        $this->assertEquals(1000000.0, $resCcod->json('preview.summary.cogs'));
     }
 
     public function test_database_sync_records_are_not_labeled_sementara_even_when_status_is_running(): void

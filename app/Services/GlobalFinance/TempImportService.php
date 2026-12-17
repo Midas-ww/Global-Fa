@@ -82,7 +82,7 @@ class TempImportService
                 'code' => 'abc',
                 'business_unit_code' => 'abc',
                 'title' => 'ABC / Heinz (Data Master Depo)',
-                'subtitle' => 'Upload .zip Data Master All Depo atau CSV Sales Invoice & Return Outlet per depo',
+                'subtitle' => 'Upload .zip Data Master All Depo, CSV Sales/Return, & opsional file HPP MJSM (.xlsx/.xls)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -90,7 +90,7 @@ class TempImportService
                 'code' => 'ccod',
                 'business_unit_code' => 'ccod',
                 'title' => 'CCOD / Coca-Cola (Data Master)',
-                'subtitle' => 'Upload .zip Data Master All Depo / per cabang CCOD (.zip, .csv, .xlsx) — anti-duplikat',
+                'subtitle' => 'Upload .zip Data Master All Depo / per cabang CCOD (.zip, .csv, .xlsx) + opsional HPP CCOD (.xls/.xlsx)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -2889,16 +2889,32 @@ class TempImportService
     {
         $targetYm = substr($targetPeriod, 0, 7);
         $entityTotals = [];
+        $hppTotals = [];
+        $hppFilenames = [];
         $seenHashes = [];
         $processedFiles = 0;
 
         $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
             $targetYm,
             &$entityTotals,
+            &$hppTotals,
+            &$hppFilenames,
             &$seenHashes,
             &$processedFiles
         ): void {
-            if ($ext !== 'csv' || str_contains(strtoupper($virtualPath), 'CCOD')) {
+            if (str_contains(strtoupper($virtualPath), 'CCOD')) {
+                return;
+            }
+
+            if (in_array($ext, ['xlsx', 'xls', 'xlsm'], true)) {
+                if ($this->consumeMjsmHppStream($localPath, $virtualPath, 'abc', $seenHashes, $hppTotals, $hppFilenames)) {
+                    $processedFiles++;
+                }
+
+                return;
+            }
+
+            if ($ext !== 'csv') {
                 return;
             }
 
@@ -2975,13 +2991,19 @@ class TempImportService
             }
         }
 
+        $info = [
+            "Otomatis tersaring ke periode {$targetYm}, mengecualikan nota berstatus Cancelled/Void, dan menggabungkan channel GT/MT/F per depo resmi ABC.",
+        ];
+        $warnings = [];
+        $this->appendMjsmHppToPreview($aggregated, $filesSummary, $info, $warnings, 'abc', $targetPeriod, $targetYm, array_keys($entityTotals), $hppTotals, $hppFilenames);
+
         if (empty($aggregated)) {
             $fallback = $this->fallbackUniversalPreviewIfMatched($files, 'abc', 'abc');
             if ($fallback !== null) {
                 return $fallback;
             }
 
-            throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
+            throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur maupun HPP ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
         }
 
         return [
@@ -2990,18 +3012,14 @@ class TempImportService
             'period' => $targetPeriod,
             'date_range' => null,
             'files_summary' => $filesSummary,
-            'info' => [
-                "Otomatis tersaring ke periode {$targetYm}, mengecualikan nota berstatus Cancelled/Void, dan menggabungkan channel GT/MT/F per depo resmi ABC.",
-            ],
-            'warnings' => [
-                'Data Master hanya berisi Penjualan & Retur Outlet (Pendapatan Usaha DPP). HPP akuntansi final & Biaya Operasional (BKU) belum tersedia pada arsip ini.',
-            ],
+            'info' => $info,
+            'warnings' => $warnings,
             'records' => array_values($aggregated),
         ];
     }
 
     /**
-     * Pratinjau data master mentahan CCOD / Coca-Cola (.zip gabungan, .zip cabang, .csv, atau .xlsx) dengan deduplikasi invoice.
+     * Pratinjau data master mentahan CCOD / Coca-Cola (.zip gabungan, .zip cabang, .csv, .xlsx) beserta HPP (.xls/.xlsx) dengan deduplikasi invoice.
      *
      * @param  array<int, array{path: string, name: string}>  $files
      * @return array<string, mixed>
@@ -3010,6 +3028,9 @@ class TempImportService
     {
         $targetYm = substr($targetPeriod, 0, 7);
         $entityTotals = [];
+        $hppTotals = [];
+        $hppFilenames = [];
+        $seenHppHashes = [];
         $seenLines = [];
         $dedupSkipped = 0;
 
@@ -3052,9 +3073,12 @@ class TempImportService
         };
 
         $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
-            $consumeSalesRow
+            $consumeSalesRow,
+            &$hppTotals,
+            &$hppFilenames,
+            &$seenHppHashes
         ): void {
-            if (! in_array($ext, ['csv', 'xlsx'], true)) {
+            if (! in_array($ext, ['csv', 'xlsx', 'xls', 'xlsm'], true)) {
                 return;
             }
 
@@ -3081,7 +3105,12 @@ class TempImportService
                 } finally {
                     fclose($fp);
                 }
-            } elseif (stripos(basename($virtualPath), 'sales') !== false || stripos(basename($virtualPath), 'penjualan') !== false) {
+
+                return;
+            }
+
+            $base = basename($virtualPath);
+            if ($ext !== 'xls' && (stripos($base, 'sales') !== false || stripos($base, 'penjualan') !== false)) {
                 $hdrMap = null;
                 $isValidSchema = false;
                 $entityCode = $this->resolveCcodEntityFromPath($virtualPath);
@@ -3104,7 +3133,11 @@ class TempImportService
 
                     return true;
                 });
+
+                return;
             }
+
+            $this->consumeMjsmHppStream($localPath, $virtualPath, 'ccod', $seenHppHashes, $hppTotals, $hppFilenames);
         });
 
         ksort($entityTotals);
@@ -3119,13 +3152,19 @@ class TempImportService
             $filesSummary[] = "{$entityCode}: {$totals['rows']} baris nota unik ({$targetYm}).";
         }
 
+        $info = [
+            "Otomatis menyaring skema Sales Outlet (mengabaikan GRN beli pabrik), membagi DPP ÷ 1,11 (non-PPN), memfilter periode {$targetYm}, dan membuang {$dedupSkipped} baris duplikat.",
+        ];
+        $warnings = [];
+        $this->appendMjsmHppToPreview($aggregated, $filesSummary, $info, $warnings, 'ccod', $targetPeriod, $targetYm, array_keys($entityTotals), $hppTotals, $hppFilenames);
+
         if (empty($aggregated)) {
             $fallback = $this->fallbackUniversalPreviewIfMatched($files, 'ccod', 'ccod');
             if ($fallback !== null) {
                 return $fallback;
             }
 
-            throw new \InvalidArgumentException("Tidak ditemukan faktur penjualan outlet CCOD pada periode {$targetYm}.");
+            throw new \InvalidArgumentException("Tidak ditemukan faktur penjualan outlet maupun HPP CCOD pada periode {$targetYm}.");
         }
 
         return [
@@ -3134,13 +3173,223 @@ class TempImportService
             'period' => $targetPeriod,
             'date_range' => null,
             'files_summary' => $filesSummary,
-            'info' => [
-                "Otomatis menyaring skema Sales Outlet (mengabaikan GRN beli pabrik), membagi DPP ÷ 1,11 (non-PPN), memfilter periode {$targetYm}, dan membuang {$dedupSkipped} baris duplikat.",
-            ],
-            'warnings' => [
-                'Data Master CCOD hanya berisi Penjualan (Pendapatan Usaha DPP). HPP & Biaya Operasional belum tersedia pada arsip ini.',
-            ],
+            'info' => $info,
+            'warnings' => $warnings,
             'records' => array_values($aggregated),
+        ];
+    }
+
+    /**
+     * Cek hash dan baca berkas HPP horizontal MJSM (ABC/CCOD) bila cocok dengan unit target.
+     *
+     * @param  array<string, bool>  $seenHashes
+     * @param  array<string, float>  $hppTotals
+     * @param  array<int, string>  $hppFilenames
+     */
+    protected function consumeMjsmHppStream(
+        string $localPath,
+        string $virtualPath,
+        string $unitCode,
+        array &$seenHashes,
+        array &$hppTotals,
+        array &$hppFilenames
+    ): bool {
+        $hash = hash_file('sha256', $localPath);
+        if ($hash !== false && isset($seenHashes[$hash])) {
+            return false;
+        }
+
+        $parsedHpp = $this->tryParseMjsmHppSpreadsheet($localPath, $virtualPath, $unitCode);
+        if ($parsedHpp === null) {
+            return false;
+        }
+
+        if ($hash !== false) {
+            $seenHashes[$hash] = true;
+        }
+        $hppFilenames[] = $parsedHpp['filename'];
+        foreach ($parsedHpp['entities'] as $entCode => $amount) {
+            $hppTotals[$entCode] = ($hppTotals[$entCode] ?? 0.0) + $amount;
+        }
+
+        return true;
+    }
+
+    /**
+     * Tambahkan baris COGS (kode 5000) dan catatan pratinjau dari berkas HPP ABC/CCOD.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<int, string>  $filesSummary
+     * @param  array<int, string>  $info
+     * @param  array<int, string>  $warnings
+     * @param  array<int, string>  $salesEntities
+     * @param  array<string, float>  $hppTotals
+     * @param  array<int, string>  $hppFilenames
+     */
+    protected function appendMjsmHppToPreview(
+        array &$aggregated,
+        array &$filesSummary,
+        array &$info,
+        array &$warnings,
+        string $unitCode,
+        string $targetPeriod,
+        string $targetYm,
+        array $salesEntities,
+        array $hppTotals,
+        array $hppFilenames
+    ): void {
+        $unitUpper = strtoupper($unitCode);
+        ksort($hppTotals);
+
+        if ($hppTotals === []) {
+            $warnings[] = $unitCode === 'abc'
+                ? 'Data Master ABC hanya berisi Penjualan & Retur Outlet (Pendapatan Usaha DPP). HPP & Biaya Operasional belum tersedia pada arsip ini.'
+                : 'Data Master CCOD hanya berisi Penjualan (Pendapatan Usaha DPP). HPP & Biaya Operasional belum tersedia pada arsip ini.';
+
+            return;
+        }
+
+        $hppLabel = implode(', ', array_unique($hppFilenames));
+        foreach ($hppTotals as $entityCode => $cogsAmt) {
+            if (abs($cogsAmt) >= 0.01) {
+                $this->addAggregated($aggregated, $unitCode, $entityCode, $targetPeriod, 'pnl', 'cogs', '5000', 'Distributor Buying Price (COGS)', $cogsAmt, "HPP {$unitUpper} ({$targetYm}): {$hppLabel}");
+            }
+        }
+
+        $hppSum = array_sum($hppTotals);
+        $hppDepoCount = count($hppTotals);
+        $info[] = "HPP / COGS {$unitUpper} ({$hppDepoCount} depo) dimuat dari {$hppLabel} sebesar Rp ".number_format($hppSum, 0, ',', '.').'.';
+        $filesSummary[] = "HPP {$unitUpper} ({$hppLabel}): {$hppDepoCount} depo, total Rp ".number_format($hppSum, 0, ',', '.').'.';
+
+        $missingHppDepos = array_values(array_diff($salesEntities, array_keys($hppTotals)));
+        if ($missingHppDepos !== []) {
+            $warnings[] = 'Depo dengan omset yang belum tercantum di berkas HPP: '.implode(', ', $missingHppDepos).' (estimasi HPP masih Rp 0).';
+        }
+        $warnings[] = 'Biaya Operasional (OPEX) & Neraca akhir tetap menunggu laporan Closing resmi.';
+    }
+
+    /**
+     * Ekstrak HPP/COGS (kode 5000 Distributor Buying Price) per depo dari Excel rekap horizontal MJSM/CCOD.
+     *
+     * @return array{filename: string, entities: array<string, float>, total: float}|null
+     */
+    protected function tryParseMjsmHppSpreadsheet(string $localPath, string $virtualPath, string $unitCode): ?array
+    {
+        $ext = strtolower(pathinfo($virtualPath, PATHINFO_EXTENSION) ?: pathinfo($localPath, PATHINFO_EXTENSION));
+        if (! in_array($ext, ['xls', 'xlsx', 'xlsm'], true)) {
+            return null;
+        }
+
+        // Hindari memuat file Excel besar non-HPP (misal Sales Invoice .xlsx multi-MB)
+        if ($ext !== 'xls' && $this->isZipXlsx($localPath)) {
+            $firstRow = $this->readFirstRowHeaders($localPath);
+            $rowText = strtoupper(implode(' ', array_map('strval', $firstRow)));
+            if ($rowText !== '' && ! str_contains($rowText, 'GL ACCOUNT') && ! str_contains($rowText, 'DESCRIPTION')) {
+                return null;
+            }
+        } elseif ($ext === 'xls' && @filesize($localPath) > 5 * 1024 * 1024) {
+            return null;
+        }
+
+        try {
+            $reader = IOFactory::createReaderForFile($localPath);
+            $reader->setReadDataOnly(true);
+            $spreadsheet = $reader->load($localPath);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $sheet = $spreadsheet->getSheet(0);
+        $maxRow = min($sheet->getHighestDataRow(), 30);
+        $maxColIdx = min(Coordinate::columnIndexFromString($sheet->getHighestDataColumn()), 50);
+
+        $headerRowIdx = null;
+        $descColIdx = null;
+        for ($r = 1; $r <= min($maxRow, 10); $r++) {
+            $aUpper = strtoupper(trim((string) $sheet->getCell("A{$r}")->getCalculatedValue()));
+            if (! str_contains($aUpper, 'GL ACCOUNT')) {
+                continue;
+            }
+            for ($c = 2; $c <= min($maxColIdx, 5); $c++) {
+                $colLetter = Coordinate::stringFromColumnIndex($c);
+                $labelUpper = strtoupper(trim((string) $sheet->getCell("{$colLetter}{$r}")->getCalculatedValue()));
+                if (str_contains($labelUpper, 'DESCRIPTION')) {
+                    $headerRowIdx = $r;
+                    $descColIdx = $c;
+                    break 2;
+                }
+            }
+        }
+
+        if ($headerRowIdx === null || $descColIdx === null) {
+            return null;
+        }
+
+        $depoCols = [];
+        $hasCcodHeader = false;
+        for ($c = $descColIdx + 1; $c <= $maxColIdx; $c++) {
+            $colLetter = Coordinate::stringFromColumnIndex($c);
+            $hdr = trim((string) $sheet->getCell("{$colLetter}{$headerRowIdx}")->getCalculatedValue());
+            $hdrUpper = strtoupper($hdr);
+            if ($hdr === '' || $hdrUpper === 'TOTAL') {
+                continue;
+            }
+            if (str_contains($hdrUpper, 'CCOD')) {
+                $hasCcodHeader = true;
+            }
+            $depoCols[$colLetter] = $hdr;
+        }
+
+        if ($depoCols === []) {
+            return null;
+        }
+        if ($unitCode === 'abc' && $hasCcodHeader) {
+            return null;
+        }
+        if ($unitCode === 'ccod' && ! $hasCcodHeader) {
+            return null;
+        }
+
+        $descColLetter = Coordinate::stringFromColumnIndex($descColIdx);
+        $entities = [];
+        $matchedCogsRow = false;
+
+        for ($r = $headerRowIdx + 1; $r <= $maxRow; $r++) {
+            $accRaw = $sheet->getCell("A{$r}")->getCalculatedValue();
+            $accNorm = is_numeric($accRaw) ? (string) (int) round((float) $accRaw) : preg_replace('/\D+/', '', (string) $accRaw);
+            $descUpper = strtoupper(trim((string) $sheet->getCell("{$descColLetter}{$r}")->getCalculatedValue()));
+
+            $isCogsRow = str_starts_with((string) $accNorm, '5000')
+                || str_contains($descUpper, 'DISTRIBUTOR BUYING PRICE')
+                || str_contains($descUpper, 'COGS');
+            if (! $isCogsRow) {
+                continue;
+            }
+
+            $matchedCogsRow = true;
+            foreach ($depoCols as $colLetter => $hdrName) {
+                $rawVal = $sheet->getCell("{$colLetter}{$r}")->getCalculatedValue();
+                $val = is_numeric($rawVal) ? (float) $rawVal : $this->cleanNumeric($rawVal);
+                if (abs($val) < 0.01) {
+                    continue;
+                }
+
+                $entCode = $unitCode === 'ccod'
+                    ? $this->resolveCcodEntityFromPath($hdrName)
+                    : $this->resolveAbcEntityFromPath($hdrName);
+
+                $entities[$entCode] = ($entities[$entCode] ?? 0.0) + $val;
+            }
+        }
+
+        if (! $matchedCogsRow || $entities === []) {
+            return null;
+        }
+
+        return [
+            'filename' => basename($virtualPath),
+            'entities' => $entities,
+            'total' => array_sum($entities),
         ];
     }
 
@@ -3299,7 +3548,7 @@ class TempImportService
     {
         $upper = strtoupper($virtualPath);
         $mapping = [
-            'BJR' => 'ABC_BJR', 'BANJARNEGARA' => 'ABC_BJR',
+            'BJR' => 'ABC_BJR', 'BANJARNEGARA' => 'ABC_BJR', 'BANJAR' => 'ABC_BJR',
             'CLP' => 'ABC_CLP', 'CILACAP' => 'ABC_CLP',
             'CRB' => 'ABC_CRB', 'CIREBON' => 'ABC_CRB',
             'MJG' => 'ABC_MJG', 'MAJENANG' => 'ABC_MJG',
@@ -3318,7 +3567,7 @@ class TempImportService
         $segments = array_reverse(preg_split('/[\/\\\\]+/', $upper) ?: [$upper]);
         foreach ($segments as $seg) {
             $normalized = (string) preg_replace('/[^A-Z0-9]+/', ' ', $seg);
-            if (preg_match('/\b(BJR|CLP|CRB|MJG|PKLF?|PWD|PWT|SKA|SKH|SMG|STG|TGLF?|WSB|YOG)\b/', $normalized, $m)) {
+            if (preg_match('/\b(BJR|CLP|CRB|MJG|PKLF?|PWD|PWT|SKA|SKH|SMG|STG|TGLF?|WSB|YOG|BANJAR)\b/', $normalized, $m)) {
                 return $mapping[$m[1]];
             }
             foreach ($mapping as $kw => $code) {

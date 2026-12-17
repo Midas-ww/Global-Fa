@@ -562,13 +562,13 @@ const TEMP_MODE_HINTS = {
     },
     abc: {
         multi: true,
-        headline: 'Pilih .zip MJSM Data Master All Depo, CSV mentah, atau ABC Nov 26 Sementara (.xlsx)',
-        hint: 'Mendukung arsip .zip Data Master sekaligus file Template Universal ABC (.xlsx)'
+        headline: 'Pilih .zip MJSM Data Master All Depo, CSV mentah, dan/atau HPP MJSM (.xlsx/.xls)',
+        hint: 'Gabung .zip Data Master dengan file HPP MJSM (.xlsx) untuk omset + COGS sekaligus, atau gunakan Template ABC Sementara'
     },
     ccod: {
         multi: true,
-        headline: 'Pilih .zip MJSM Data Master All Depo, .zip/.csv/.xlsx CCOD, atau CCOD Nov 26 Sementara (.xlsx)',
-        hint: 'Mendukung arsip .zip Data Master (anti-duplikat) sekaligus file Template Universal CCOD (.xlsx)'
+        headline: 'Pilih .zip MJSM Data Master All Depo, .zip/.csv/.xlsx CCOD, dan/atau HPP CCOD (.xls/.xlsx)',
+        hint: 'Gabung .zip Data Master dengan HPP CCOD (.xls) untuk omset + COGS sekaligus (anti-duplikat faktur), atau Template CCOD Sementara'
     },
     xtrans: {
         multi: true,
