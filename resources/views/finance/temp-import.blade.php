@@ -562,8 +562,8 @@ const TEMP_MODE_HINTS = {
     },
     abc: {
         multi: true,
-        headline: 'Pilih PL NOVEMBER 2026 (.xlsx) [P&L lengkap 14 depo + OPEX], atau .zip Data Master & HPP MJSM',
-        hint: 'Jika sudah punya file PL export per depo (seperti PL NOVEMBER 2026.xlsx), cukup upload file itu saja; kalau belum, gabung .zip Data Master + HPP MJSM'
+        headline: 'Pilih PL NOVEMBER 2026 (.xlsx), + opsional Bank, Rekap Klaim, & .zip Data Master untuk Neraca Sementara CCOD x ABC',
+        hint: 'Upload PL NOVEMBER 2026.xlsx saja jika hanya butuh P&L ABC; tambahkan ALL BANK MJSM + BCA 7788 + SINARMAS 2203 + .zip Data Master + Rekap Klaim (pastikan CCOD sudah diupload/disertakan) untuk membentuk Neraca Sementara CCOD x ABC'
     },
     ccod: {
         multi: true,

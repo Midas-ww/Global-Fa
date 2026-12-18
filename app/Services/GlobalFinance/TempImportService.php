@@ -10,6 +10,7 @@ use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\IOFactory;
+use PhpOffice\PhpSpreadsheet\Shared\Date;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
@@ -81,8 +82,8 @@ class TempImportService
             'abc' => [
                 'code' => 'abc',
                 'business_unit_code' => 'abc',
-                'title' => 'ABC / Heinz (Data Master, HPP, & PL)',
-                'subtitle' => 'Upload PL NOVEMBER 2026 (.xlsx) untuk P&L lengkap 14 depo + OPEX, atau .zip Data Master & HPP MJSM',
+                'title' => 'ABC / Heinz (+ Neraca CCOD x ABC)',
+                'subtitle' => 'Upload PL NOVEMBER 2026 (.xlsx) untuk P&L ABC, + opsional file Bank, Rekap Klaim, & .zip Data Master untuk menyusun Neraca Sementara CCOD x ABC',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -2894,6 +2895,32 @@ class TempImportService
         $exportedPnl = null;
         $seenHashes = [];
         $processedFiles = 0;
+        $bsMeta = [
+            'has_bank' => false,
+            'has_purchase' => false,
+            'has_claims' => false,
+            'bank_accounts' => [],
+            'bank_oct_end' => 0.0,
+            'bank_nov_end' => 0.0,
+            'bank_delta' => 0.0,
+            'bank_sales_in' => 0.0,
+            'bank_claim_abc_in' => 0.0,
+            'bank_claim_ccod_in' => 0.0,
+            'bank_other_in' => 0.0,
+            'bank_principal_paid' => 0.0,
+            'bank_tax_paid' => 0.0,
+            'bank_opex_ho_paid' => 0.0,
+            'bank_other_out' => 0.0,
+            'claim_ccod_rekap_paid' => 0.0,
+            'abc_purch_dpp' => 0.0,
+            'abc_purch_ppn' => 0.0,
+            'ccod_purch_dpp' => 0.0,
+            'ccod_purch_ppn' => 0.0,
+            'ccod_purch_tot' => 0.0,
+            'seen_purch_keys' => [],
+            'ccod_pnl_from_file' => null,
+            'bs_files_summary' => [],
+        ];
 
         $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
             $targetPeriod,
@@ -2903,13 +2930,43 @@ class TempImportService
             &$hppFilenames,
             &$exportedPnl,
             &$seenHashes,
-            &$processedFiles
+            &$processedFiles,
+            &$bsMeta
         ): void {
-            if (str_contains(strtoupper($virtualPath), 'CCOD')) {
-                return;
-            }
-
             if (in_array($ext, ['xlsx', 'xls', 'xlsm'], true)) {
+                if ($this->tryConsumeMjsmBankSpreadsheet($localPath, $virtualPath, $targetYm, $bsMeta)) {
+                    $processedFiles++;
+
+                    return;
+                }
+
+                if ($this->tryConsumeMjsmClaimSpreadsheet($localPath, $virtualPath, $targetYm, $bsMeta)) {
+                    $processedFiles++;
+
+                    return;
+                }
+
+                if ($bsMeta['ccod_pnl_from_file'] === null && str_contains(strtoupper($virtualPath), 'CCOD')) {
+                    $parsedCcodPnl = $this->tryParseCcodExportedPnlSpreadsheet($localPath, $virtualPath, $targetPeriod);
+                    if ($parsedCcodPnl !== null) {
+                        $bsMeta['ccod_pnl_from_file'] = $parsedCcodPnl['records'];
+                        $bsMeta['bs_files_summary'][] = basename($virtualPath).': P&L CCOD ikut dihitung ke Laba Berjalan & Piutang Neraca CCOD x ABC.';
+                        $processedFiles++;
+
+                        return;
+                    }
+                }
+
+                if ($this->tryConsumeMjsmPurchaseSpreadsheet($localPath, $virtualPath, $targetYm, $bsMeta)) {
+                    $processedFiles++;
+
+                    return;
+                }
+
+                if (str_contains(strtoupper($virtualPath), 'CCOD')) {
+                    return;
+                }
+
                 if ($exportedPnl === null) {
                     $parsedPnl = $this->tryParseAbcExportedPnlSpreadsheet($localPath, $virtualPath, $targetPeriod);
                     if ($parsedPnl !== null) {
@@ -2937,6 +2994,16 @@ class TempImportService
                     return;
                 }
                 $seenHashes[$hash] = true;
+            }
+
+            if ($this->tryConsumeMjsmPurchaseCsv($localPath, $virtualPath, $targetYm, $bsMeta)) {
+                $processedFiles++;
+
+                return;
+            }
+
+            if (str_contains(strtoupper($virtualPath), 'CCOD')) {
+                return;
             }
 
             $fp = fopen($localPath, 'rb');
@@ -2989,34 +3056,50 @@ class TempImportService
             }
         });
 
-        if ($exportedPnl !== null) {
-            return $exportedPnl;
-        }
-
-        ksort($entityTotals);
-        if ($exportedPnl !== null) {
-            return $exportedPnl;
-        }
-
         $aggregated = [];
         $filesSummary = [];
-        foreach ($entityTotals as $entityCode => $totals) {
-            if (abs($totals['sales_ebt']) >= 0.01) {
-                $this->addAggregated($aggregated, 'abc', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-01-01', 'Penjualan ABC (DPP Sementara)', $totals['sales_ebt'], "Data Master ABC ({$targetYm})");
+        $info = [];
+        $warnings = [];
+
+        if ($exportedPnl !== null) {
+            foreach ($exportedPnl['records'] as $rec) {
+                $k = implode('|', [
+                    $rec['business_unit_code'],
+                    $rec['entity_code'],
+                    $rec['period'],
+                    $rec['report_type'],
+                    $rec['category'],
+                    $rec['account_code'],
+                    $rec['account_name'],
+                ]);
+                $aggregated[$k] = $rec;
             }
-            if (abs($totals['ret_gross']) >= 0.01) {
-                $this->addAggregated($aggregated, 'abc', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-04-01', 'Retur Outlet ABC (Sementara)', -$totals['ret_gross'], "Data Master ABC ({$targetYm})");
+            $filesSummary = $exportedPnl['files_summary'];
+            $info = $exportedPnl['info'];
+            $warnings = $exportedPnl['warnings'];
+        } else {
+            ksort($entityTotals);
+            foreach ($entityTotals as $entityCode => $totals) {
+                if (abs($totals['sales_ebt']) >= 0.01) {
+                    $this->addAggregated($aggregated, 'abc', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-01-01', 'Penjualan ABC (DPP Sementara)', $totals['sales_ebt'], "Data Master ABC ({$targetYm})");
+                }
+                if (abs($totals['ret_gross']) >= 0.01) {
+                    $this->addAggregated($aggregated, 'abc', $entityCode, $targetPeriod, 'pnl', 'revenue', '4000-04-01', 'Retur Outlet ABC (Sementara)', -$totals['ret_gross'], "Data Master ABC ({$targetYm})");
+                }
+                if ($totals['sales_rows'] > 0 || $totals['ret_rows'] > 0) {
+                    $filesSummary[] = "{$entityCode}: {$totals['sales_rows']} baris penjualan, {$totals['ret_rows']} baris retur ({$targetYm}).";
+                }
             }
-            if ($totals['sales_rows'] > 0 || $totals['ret_rows'] > 0) {
-                $filesSummary[] = "{$entityCode}: {$totals['sales_rows']} baris penjualan, {$totals['ret_rows']} baris retur ({$targetYm}).";
-            }
+
+            $info = [
+                "Otomatis tersaring ke periode {$targetYm}, mengecualikan nota berstatus Cancelled/Void, dan menggabungkan channel GT/MT/F per depo resmi ABC.",
+            ];
+            $this->appendMjsmHppToPreview($aggregated, $filesSummary, $info, $warnings, 'abc', $targetPeriod, $targetYm, array_keys($entityTotals), $hppTotals, $hppFilenames);
         }
 
-        $info = [
-            "Otomatis tersaring ke periode {$targetYm}, mengecualikan nota berstatus Cancelled/Void, dan menggabungkan channel GT/MT/F per depo resmi ABC.",
-        ];
-        $warnings = [];
-        $this->appendMjsmHppToPreview($aggregated, $filesSummary, $info, $warnings, 'abc', $targetPeriod, $targetYm, array_keys($entityTotals), $hppTotals, $hppFilenames);
+        if ($bsMeta['has_bank']) {
+            $this->appendMjsmTempBalanceSheet($aggregated, $targetPeriod, $bsMeta, $filesSummary, $info, $warnings);
+        }
 
         if (empty($aggregated)) {
             $fallback = $this->fallbackUniversalPreviewIfMatched($files, 'abc', 'abc');
@@ -3037,6 +3120,654 @@ class TempImportService
             'warnings' => $warnings,
             'records' => array_values($aggregated),
         ];
+    }
+
+    /**
+     * Parse tanggal format campuran CSV/Excel MJSM (YYYY-MM-DD, DD-MM-YYYY, DD-MMM-YY, atau serial Excel) ke YYYY-MM.
+     */
+    protected function parseMjsmYearMonth(mixed $raw): string
+    {
+        if (is_numeric($raw) && (float) $raw > 40000 && (float) $raw < 60000) {
+            return Date::excelToDateTimeObject((float) $raw)->format('Y-m');
+        }
+
+        $s = trim((string) $raw);
+        if ($s === '') {
+            return '';
+        }
+
+        if (preg_match('/^(20\d{2})[-\/](\d{1,2})/', $s, $m) === 1) {
+            return sprintf('%04d-%02d', (int) $m[1], (int) $m[2]);
+        }
+        if (preg_match('/^(\d{1,2})[-\/](\d{1,2})[-\/](20\d{2})/', $s, $m) === 1) {
+            return sprintf('%04d-%02d', (int) $m[3], (int) $m[2]);
+        }
+        if (preg_match('/^(\d{1,2})[-\/]([A-Za-z]{3})[-\/](\d{2,4})/', $s, $m) === 1) {
+            $monthMap = [
+                'jan' => '01', 'feb' => '02', 'mar' => '03', 'apr' => '04', 'may' => '05', 'mei' => '05',
+                'jun' => '06', 'jul' => '07', 'aug' => '08', 'agu' => '08', 'ags' => '08', 'sep' => '09',
+                'oct' => '10', 'okt' => '10', 'nov' => '11', 'dec' => '12', 'des' => '12',
+            ];
+            $mo = $monthMap[strtolower($m[2])] ?? '';
+            $yr = strlen($m[3]) === 2 ? '20'.$m[3] : $m[3];
+            if ($mo !== '') {
+                return "{$yr}-{$mo}";
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * Baca workbook Rekening Bank MJSM (ALL BANK MJSM ABC, BANK BCA 7788 COCA COLA, SINARMAS 2203) dengan deduplikasi per rekening.
+     *
+     * @param  array<string, mixed>  $bsMeta
+     */
+    protected function tryConsumeMjsmBankSpreadsheet(string $localPath, string $virtualPath, string $targetYm, array &$bsMeta): bool
+    {
+        $upper = strtoupper(basename($virtualPath));
+        if (! str_contains($upper, 'BANK') && ! str_contains($upper, 'SINARMAS') && ! str_contains($upper, 'SIMAS') && ! str_contains($upper, 'MANDIRI') && ! str_contains($upper, 'BCA')) {
+            return false;
+        }
+
+        try {
+            $reader = IOFactory::createReaderForFile($localPath);
+            if (method_exists($reader, 'setReadDataOnly')) {
+                $reader->setReadDataOnly(true);
+            }
+            $spreadsheet = $reader->load($localPath);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        $consumedAny = false;
+
+        try {
+            foreach ($spreadsheet->getAllSheets() as $sheet) {
+                $highestRow = $sheet->getHighestDataRow();
+                if ($highestRow < 5) {
+                    continue;
+                }
+
+                $debCol = 'D';
+                $kreCol = 'E';
+                $balCol = 'F';
+                $catCol = 'G';
+                $descCol = 'B';
+                $headerRow = null;
+
+                for ($r = 1; $r <= min($highestRow, 12); $r++) {
+                    $hasBalHdr = false;
+                    $hasDebKreHdr = false;
+                    foreach (range('A', 'H') as $c) {
+                        $val = strtoupper(trim((string) ($sheet->getCell("{$c}{$r}")->getValue() ?? '')));
+                        if ($val === '' || str_starts_with($val, '=')) {
+                            continue;
+                        }
+                        if ($val === 'SALDO' || $val === 'BALANCE') {
+                            $balCol = $c;
+                            $hasBalHdr = true;
+                        } elseif ($val === 'DEBIT' || $val === 'DEBET' || str_starts_with($val, 'DEBET') || $val === 'DR.' || $val === 'DR') {
+                            $debCol = $c;
+                            $hasDebKreHdr = true;
+                        } elseif ($val === 'KREDIT' || $val === 'CREDIT' || str_starts_with($val, 'KREDIT') || $val === 'CR.' || $val === 'CR') {
+                            $kreCol = $c;
+                            $hasDebKreHdr = true;
+                        } elseif ($val === 'DESCRIPTION' || $val === 'KETERANGAN' || $val === 'RINCIAN TRANSAKSI' || $val === 'TRANSACTION DESCRIPTION') {
+                            $descCol = $c;
+                        }
+                    }
+                    if ($hasBalHdr && $hasDebKreHdr) {
+                        $headerRow = $r;
+                        break;
+                    }
+                }
+
+                if ($headerRow === null) {
+                    continue;
+                }
+
+                $sheetTitleUpper = strtoupper(trim($sheet->getTitle()));
+                if (str_contains($sheetTitleUpper, 'SINARMAS') || str_contains($sheetTitleUpper, 'SIMAS')) {
+                    $catCol = 'E';
+                }
+
+                $acctNo = preg_replace('/\D+/', '', $sheetTitleUpper) ?: '';
+                if (strlen($acctNo) < 6) {
+                    $acctNo = '';
+                    for ($r = 1; $r < $headerRow; $r++) {
+                        $bVal = trim((string) ($sheet->getCell("B{$r}")->getValue() ?? ''));
+                        if ($bVal !== '' && ! str_starts_with($bVal, '=') && preg_match('/(\d[\d\-\s]{5,}\d)/', $bVal, $m) === 1) {
+                            $acctNo = preg_replace('/\D+/', '', $m[1]);
+                            break;
+                        }
+                    }
+                }
+
+                $acctKey = $acctNo !== '' ? $acctNo : $sheetTitleUpper;
+                if (isset($bsMeta['bank_accounts'][$acctKey])) {
+                    $consumedAny = true;
+
+                    continue;
+                }
+
+                // Deteksi arah saldo: pada Mandiri REK KORAN (+Debet -Kredit), sedang BCA/Maybank/Sinarmas (-Debet +Kredit)
+                $prevCalBal = null;
+                $debIsInflow = false;
+                for ($r = $headerRow + 1; $r <= min($highestRow, $headerRow + 80); $r++) {
+                    $rawBal = $sheet->getCell("{$balCol}{$r}")->getCalculatedValue();
+                    if (! is_numeric($rawBal)) {
+                        continue;
+                    }
+                    $balVal = (float) $rawBal;
+                    $v1 = (float) ($sheet->getCell("{$debCol}{$r}")->getValue() ?? 0);
+                    $v2 = (float) ($sheet->getCell("{$kreCol}{$r}")->getValue() ?? 0);
+                    if ($prevCalBal !== null && ($v1 > 0 || $v2 > 0) && abs($v1 - $v2) > 0.01) {
+                        $errBank = abs(($prevCalBal - $v1 + $v2) - $balVal);
+                        $errMandiri = abs(($prevCalBal + $v1 - $v2) - $balVal);
+                        if ($errMandiri < 5 && $errMandiri < $errBank) {
+                            $debIsInflow = true;
+                            break;
+                        }
+                        if ($errBank < 5 && $errBank < $errMandiri) {
+                            $debIsInflow = false;
+                            break;
+                        }
+                    }
+                    $prevCalBal = $balVal;
+                }
+
+                $prePeriodRow = null;
+                $targetEndRow = null;
+                for ($r = $headerRow + 1; $r <= $highestRow; $r++) {
+                    $ym = $this->parseMjsmYearMonth($sheet->getCell("A{$r}")->getValue());
+                    if ($ym === '') {
+                        continue;
+                    }
+                    if ($ym < $targetYm) {
+                        $prePeriodRow = $r;
+                    }
+                    if ($ym <= $targetYm) {
+                        $targetEndRow = $r;
+                    }
+                    if ($ym !== $targetYm) {
+                        continue;
+                    }
+
+                    $v1 = $this->cleanNumeric($sheet->getCell("{$debCol}{$r}")->getValue() ?? 0);
+                    $v2 = $this->cleanNumeric($sheet->getCell("{$kreCol}{$r}")->getValue() ?? 0);
+                    $inAmt = $debIsInflow ? $v1 : $v2;
+                    $outAmt = $debIsInflow ? $v2 : $v1;
+
+                    $desc = strtoupper((string) ($sheet->getCell("{$descCol}{$r}")->getValue() ?? ''));
+                    $cat = strtoupper((string) ($sheet->getCell("{$catCol}{$r}")->getValue() ?? ''));
+                    $combo = $cat.' '.$desc;
+
+                    if ($outAmt > 0.01) {
+                        if (preg_match('/PEMINDAHAN|PINDAH|OVERBOOK|DROPPING/i', $combo) === 1
+                            && preg_match('/PRINCIPLE|PRINCIPAL|HEINZ|CCOD|PAJAK/i', $combo) !== 1) {
+                            // Transfer antarbank internal
+                        } elseif (preg_match('/PRINCIPLE|PRINCIPAL|HEINZ|HAI\b|CCOD|COCA[\s\-]*COLA|EUROPASIA|BAYAR UTANG/i', $combo) === 1
+                            && preg_match('/ADMIN\/RTGS|BIAYA ADMIN/i', $combo) !== 1) {
+                            $bsMeta['bank_principal_paid'] += $outAmt;
+                        } elseif (preg_match('/PAJAK|PPN|PPH|BILLING|MPN/i', $combo) === 1) {
+                            $bsMeta['bank_tax_paid'] += $outAmt;
+                        } elseif (preg_match('/GAJI|SEWA|ADMIN|KLIRING|BUNGA|HO\b|TARIK TUNAI|WITHDRAW|RTGS|TAGIHAN HO/i', $combo) === 1) {
+                            $bsMeta['bank_opex_ho_paid'] += $outAmt;
+                        } else {
+                            $bsMeta['bank_other_out'] += $outAmt;
+                        }
+                    }
+
+                    if ($inAmt > 0.01) {
+                        if (preg_match('/PEMINDAHAN|PINDAH|DROPPING|PENCAIRAN|TOPUP/i', $combo) === 1) {
+                            // Transfer antarbank internal
+                        } elseif (preg_match('/KLAIM|CLAIM/i', $combo) === 1) {
+                            if (str_contains($combo, 'COCA') || str_contains($combo, 'CCOD')) {
+                                $bsMeta['bank_claim_ccod_in'] += $inAmt;
+                            } else {
+                                $bsMeta['bank_claim_abc_in'] += $inAmt;
+                            }
+                        } elseif (preg_match('/LAP\.?KAS|SB\.?LAP|SETORAN|TAGIHAN|CASH DEPOSIT|INCOMING|BI-FAST|TRSF|SWITCHING|TRANSFER|INWARD|SURYA|SMG|TGL|PWD/i', $combo) === 1) {
+                            $bsMeta['bank_sales_in'] += $inAmt;
+                        } else {
+                            $bsMeta['bank_other_in'] += $inAmt;
+                        }
+                    }
+                }
+
+                $preBal = $prePeriodRow !== null ? $this->cleanNumeric($sheet->getCell("{$balCol}{$prePeriodRow}")->getCalculatedValue() ?? 0) : 0.0;
+                $endBal = $targetEndRow !== null ? $this->cleanNumeric($sheet->getCell("{$balCol}{$targetEndRow}")->getCalculatedValue() ?? 0) : $preBal;
+
+                $bsMeta['bank_accounts'][$acctKey] = ['name' => $sheet->getTitle(), 'pre' => $preBal, 'end' => $endBal];
+                $bsMeta['bank_oct_end'] += $preBal;
+                $bsMeta['bank_nov_end'] += $endBal;
+                $bsMeta['bank_delta'] = $bsMeta['bank_nov_end'] - $bsMeta['bank_oct_end'];
+                $bsMeta['has_bank'] = true;
+                $consumedAny = true;
+            }
+        } finally {
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+        }
+
+        if ($consumedAny) {
+            $cnt = count($bsMeta['bank_accounts']);
+            $bsMeta['bs_files_summary'][] = basename($virtualPath).": Mutasi bank ({$cnt} rekening unik, delta bersih Rp ".number_format($bsMeta['bank_delta'], 0, ',', '.').').';
+        }
+
+        return $consumedAny;
+    }
+
+    /**
+     * Baca file REKAP KLAIM COCA COLA.xlsx untuk mencatat pencairan klaim pada periode target.
+     *
+     * @param  array<string, mixed>  $bsMeta
+     */
+    protected function tryConsumeMjsmClaimSpreadsheet(string $localPath, string $virtualPath, string $targetYm, array &$bsMeta): bool
+    {
+        $upper = strtoupper(basename($virtualPath));
+        if (! str_contains($upper, 'KLAIM') && ! str_contains($upper, 'CLAIM')) {
+            return false;
+        }
+
+        try {
+            $reader = IOFactory::createReaderForFile($localPath);
+            if (method_exists($reader, 'setReadDataOnly')) {
+                $reader->setReadDataOnly(true);
+            }
+            $spreadsheet = $reader->load($localPath);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        $matched = false;
+        $paidTotal = 0.0;
+
+        try {
+            $sheet = $spreadsheet->getActiveSheet();
+            $highestRow = $sheet->getHighestDataRow();
+            $amtCol = null;
+            $payCol = null;
+            $hdrRow = null;
+
+            for ($r = 1; $r <= min($highestRow, 10); $r++) {
+                foreach (range('A', 'J') as $c) {
+                    $v = strtoupper(trim((string) ($sheet->getCell("{$c}{$r}")->getValue() ?? '')));
+                    if (str_contains($v, 'NOMINAL KWITANSI') || $v === 'NOMINAL') {
+                        $amtCol = $c;
+                    } elseif (str_contains($v, 'PAYMENT DATE') || str_contains($v, 'TGL CAIR')) {
+                        $payCol = $c;
+                    }
+                }
+                if ($amtCol !== null && $payCol !== null) {
+                    $hdrRow = $r;
+                    break;
+                }
+            }
+
+            if ($hdrRow !== null) {
+                $matched = true;
+                for ($r = $hdrRow + 1; $r <= $highestRow; $r++) {
+                    if ($this->parseMjsmYearMonth($sheet->getCell("{$payCol}{$r}")->getValue()) !== $targetYm) {
+                        continue;
+                    }
+                    $paidTotal += abs($this->cleanNumeric($sheet->getCell("{$amtCol}{$r}")->getCalculatedValue() ?? 0));
+                }
+            }
+        } finally {
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+        }
+
+        if ($matched) {
+            $bsMeta['has_claims'] = true;
+            $bsMeta['claim_ccod_rekap_paid'] += $paidTotal;
+            $bsMeta['bs_files_summary'][] = basename($virtualPath).': Pencairan klaim CCOD Rp '.number_format($paidTotal, 0, ',', '.')." ({$targetYm}).";
+        }
+
+        return $matched;
+    }
+
+    /**
+     * Baca CSV Pembelian DO ABC (advance_shipping_notices.csv) maupun CCOD (Purchase Invoice No + Total Amount).
+     *
+     * @param  array<string, mixed>  $bsMeta
+     */
+    protected function tryConsumeMjsmPurchaseCsv(string $localPath, string $virtualPath, string $targetYm, array &$bsMeta): bool
+    {
+        $low = strtolower($virtualPath);
+        if (str_contains($low, 'notice_item') || str_contains($low, 'tax') || str_contains($low, 'sales') || str_contains($low, 'retur') || str_contains($low, 'reject') || str_contains($low, 'redject')) {
+            return false;
+        }
+
+        $fp = @fopen($localPath, 'rb');
+        if ($fp === false) {
+            return false;
+        }
+
+        $matched = false;
+
+        try {
+            $delimiter = $this->detectCsvDelimiter($fp);
+            $rawHdr = fgetcsv($fp, 0, $delimiter, '"', '\\');
+            if (! is_array($rawHdr) || empty($rawHdr)) {
+                return false;
+            }
+            $hdrMap = $this->normalizeCsvHeaderMap($rawHdr);
+
+            // 1. ABC ASN CSV (Barang datang dari HAI)
+            if (isset($hdrMap['net_value'], $hdrMap['type'], $hdrMap['advance_shipping_notice_number'])) {
+                $matched = true;
+                while (($row = fgetcsv($fp, 0, $delimiter, '"', '\\')) !== false) {
+                    if (strtoupper(trim((string) ($row[$hdrMap['type']] ?? ''))) !== 'PRINCIPAL') {
+                        continue;
+                    }
+                    $rd = trim((string) ($row[$hdrMap['receive_date'] ?? -1] ?? ''));
+                    $dd = trim((string) ($row[$hdrMap['date'] ?? -1] ?? ''));
+                    if ($this->parseMjsmYearMonth($rd !== '' ? $rd : $dd) !== $targetYm) {
+                        continue;
+                    }
+                    $comp = trim((string) ($row[$hdrMap['company_code'] ?? -1] ?? 'ABC'));
+                    $asn = trim((string) ($row[$hdrMap['advance_shipping_notice_number']] ?? ''));
+                    $grn = trim((string) ($row[$hdrMap['principal_goods_receive_note_number'] ?? -1] ?? ''));
+                    $val = $this->cleanNumeric($row[$hdrMap['net_value']] ?? 0);
+                    $k = "ABC|{$comp}|{$asn}|{$grn}|".round($val, 2);
+                    if (isset($bsMeta['seen_purch_keys'][$k])) {
+                        continue;
+                    }
+                    $bsMeta['seen_purch_keys'][$k] = true;
+                    $bsMeta['abc_purch_dpp'] += $val;
+                    $bsMeta['abc_purch_ppn'] += round($val * 0.11, 2);
+                    $bsMeta['has_purchase'] = true;
+                }
+            } elseif (($cPi = $hdrMap['purchase invoice no'] ?? ($hdrMap['purchase_invoice_no'] ?? null)) !== null
+                && ($cTot = $hdrMap['total amount'] ?? ($hdrMap['total_amount'] ?? null)) !== null) {
+                // 2. CCOD Purchase Invoice CSV
+                $matched = true;
+                $cDt = $hdrMap['grn date'] ?? ($hdrMap['grn_date'] ?? ($hdrMap['document date'] ?? ($hdrMap['document_date'] ?? -1)));
+                $cSt = $hdrMap['pi status'] ?? ($hdrMap['pi_status'] ?? -1);
+                $cDist = $hdrMap['distributor name'] ?? ($hdrMap['distributor_name'] ?? ($hdrMap['distributor code'] ?? ($hdrMap['distributor_code'] ?? -1)));
+                $cIc = $hdrMap['item code'] ?? ($hdrMap['item_code'] ?? -1);
+                $cDpp = $hdrMap['dpp'] ?? -1;
+                $cPpn = $hdrMap['ppn'] ?? -1;
+
+                while (($row = fgetcsv($fp, 0, $delimiter, '"', '\\')) !== false) {
+                    if ($cDt >= 0 && $this->parseMjsmYearMonth($row[$cDt] ?? '') !== $targetYm) {
+                        continue;
+                    }
+                    if ($cSt >= 0 && str_contains(strtolower((string) ($row[$cSt] ?? '')), 'cancel')) {
+                        continue;
+                    }
+                    $dist = trim((string) ($row[$cDist] ?? basename(dirname($virtualPath))));
+                    $pi = trim((string) ($row[$cPi] ?? ''));
+                    $ic = $cIc >= 0 ? trim((string) ($row[$cIc] ?? '')) : '';
+                    $tot = $this->cleanNumeric($row[$cTot] ?? 0);
+                    $dpp = ($cDpp >= 0 && $this->cleanNumeric($row[$cDpp] ?? 0) > 0)
+                        ? $this->cleanNumeric($row[$cDpp])
+                        : round($tot / 1.11, 2);
+                    $ppn = ($cPpn >= 0 && $this->cleanNumeric($row[$cPpn] ?? 0) > 0)
+                        ? $this->cleanNumeric($row[$cPpn])
+                        : round($tot - $dpp, 2);
+
+                    $k = "CCOD|{$dist}|{$pi}|{$ic}|".round($tot, 2);
+                    if (isset($bsMeta['seen_purch_keys'][$k])) {
+                        continue;
+                    }
+                    $bsMeta['seen_purch_keys'][$k] = true;
+                    $bsMeta['ccod_purch_tot'] += $tot;
+                    $bsMeta['ccod_purch_dpp'] += $dpp;
+                    $bsMeta['ccod_purch_ppn'] += $ppn;
+                    $bsMeta['has_purchase'] = true;
+                }
+            }
+        } finally {
+            fclose($fp);
+        }
+
+        return $matched;
+    }
+
+    /**
+     * Baca Spreadsheet Pembelian CCOD (.xlsx/.xls) dengan kolom Purchase Invoice No + Total Amount.
+     *
+     * @param  array<string, mixed>  $bsMeta
+     */
+    protected function tryConsumeMjsmPurchaseSpreadsheet(string $localPath, string $virtualPath, string $targetYm, array &$bsMeta): bool
+    {
+        $low = strtolower(basename($virtualPath));
+        if (! str_contains($low, 'purch')) {
+            return false;
+        }
+
+        try {
+            $reader = IOFactory::createReaderForFile($localPath);
+            if (method_exists($reader, 'setReadDataOnly')) {
+                $reader->setReadDataOnly(true);
+            }
+            $spreadsheet = $reader->load($localPath);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        $matched = false;
+
+        try {
+            $sheet = $spreadsheet->getActiveSheet();
+            $hdr = [];
+            for ($c = 1; $c <= 20; $c++) {
+                $cl = Coordinate::stringFromColumnIndex($c);
+                $hdr[strtolower(trim((string) ($sheet->getCell("{$cl}1")->getValue() ?? '')))] = $cl;
+            }
+            if (isset($hdr['purchase invoice no'], $hdr['total amount'])) {
+                $matched = true;
+                $cDt = $hdr['grn date'] ?? ($hdr['document date'] ?? null);
+                $cPi = $hdr['purchase invoice no'];
+                $cIc = $hdr['item code'] ?? null;
+                $cTot = $hdr['total amount'];
+                $cSt = $hdr['pi status'] ?? null;
+                $cDist = $hdr['distributor name'] ?? null;
+
+                for ($rr = 2; $rr <= $sheet->getHighestDataRow(); $rr++) {
+                    if ($cDt !== null && $this->parseMjsmYearMonth($sheet->getCell("{$cDt}{$rr}")->getValue()) !== $targetYm) {
+                        continue;
+                    }
+                    if ($cSt !== null && str_contains(strtolower((string) ($sheet->getCell("{$cSt}{$rr}")->getValue() ?? '')), 'cancel')) {
+                        continue;
+                    }
+                    $dist = $cDist !== null ? trim((string) ($sheet->getCell("{$cDist}{$rr}")->getValue() ?? '')) : basename(dirname($virtualPath));
+                    $pi = trim((string) ($sheet->getCell("{$cPi}{$rr}")->getValue() ?? ''));
+                    $ic = $cIc !== null ? trim((string) ($sheet->getCell("{$cIc}{$rr}")->getValue() ?? '')) : (string) $rr;
+                    $tot = $this->cleanNumeric($sheet->getCell("{$cTot}{$rr}")->getValue() ?? 0);
+                    $dpp = round($tot / 1.11, 2);
+                    $ppn = round($tot - $dpp, 2);
+
+                    $k = "CCOD|{$dist}|{$pi}|{$ic}|".round($tot, 2);
+                    if (isset($bsMeta['seen_purch_keys'][$k])) {
+                        continue;
+                    }
+                    $bsMeta['seen_purch_keys'][$k] = true;
+                    $bsMeta['ccod_purch_tot'] += $tot;
+                    $bsMeta['ccod_purch_dpp'] += $dpp;
+                    $bsMeta['ccod_purch_ppn'] += $ppn;
+                    $bsMeta['has_purchase'] = true;
+                }
+            }
+        } finally {
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+        }
+
+        return $matched;
+    }
+
+    /**
+     * Susun Neraca Sementara Gabungan CCOD x ABC (entitas MJSM, unit abc) berbasis carry-forward Neraca bulan lalu + P&L ABC & CCOD + Bank + Purchase + Klaim.
+     *
+     * @param  array<string, array<string, mixed>>  $aggregated
+     * @param  array<string, mixed>  $bsMeta
+     * @param  array<int, string>  $filesSummary
+     * @param  array<int, string>  $info
+     * @param  array<int, string>  $warnings
+     */
+    protected function appendMjsmTempBalanceSheet(
+        array &$aggregated,
+        string $targetPeriod,
+        array $bsMeta,
+        array &$filesSummary,
+        array &$info,
+        array &$warnings
+    ): void {
+        $cf = $this->loadCarryForwardBalanceSheetRows('abc', $targetPeriod, 'Neraca Sementara Gabungan CCOD x ABC (MJSM)');
+        if (! $cf['used_carry_forward']) {
+            $warnings[] = 'Neraca Sementara CCOD x ABC belum dapat dibentuk karena saldo Neraca bulan sebelumnya (misal Oktober PL & BS Detail MJSM) belum ada di database. Upload Neraca bulan lalu via menu /import terlebih dahulu.';
+
+            return;
+        }
+
+        $bsRows = $cf['rows'];
+        $abcPnlRecords = array_values(array_filter(
+            $aggregated,
+            fn (array $r): bool => $r['period'] === $targetPeriod && ($r['report_type'] ?? 'pnl') === 'pnl'
+        ));
+
+        // Ambil kontribusi P&L CCOD dari file yang ikut diupload, atau otomatis dari DB periode target jika sudah diupload di mode CCOD
+        $ccodPnlSource = 'uploaded';
+        $ccodPnlRows = $bsMeta['ccod_pnl_from_file'];
+        if ($ccodPnlRows === null) {
+            $ccodPnlSource = 'db';
+            $ccodPnlRows = GlobalFinancialRecord::query()
+                ->where('business_unit_code', 'ccod')
+                ->where('report_type', 'pnl')
+                ->whereDate('period', $targetPeriod)
+                ->get(['category', 'account_code', 'account_name', 'amount'])
+                ->map(fn ($r): array => [
+                    'category' => (string) $r->category,
+                    'account_code' => (string) ($r->account_code ?? ''),
+                    'account_name' => (string) $r->account_name,
+                    'amount' => (float) $r->amount,
+                ])
+                ->all();
+        }
+
+        $splitMetrics = static function (array $rows): array {
+            $outletRev = 0.0;
+            $discRev = 0.0;
+            $cogs = 0.0;
+            $opex = 0.0;
+            $otherNet = 0.0;
+            foreach ($rows as $row) {
+                $cat = (string) ($row['category'] ?? '');
+                $code = (string) ($row['account_code'] ?? '');
+                $amt = (float) ($row['amount'] ?? 0);
+                if ($cat === 'revenue') {
+                    if (str_starts_with($code, '4000-02') || str_starts_with($code, '4000-03')) {
+                        $discRev += $amt;
+                    } else {
+                        $outletRev += $amt;
+                    }
+                } elseif ($cat === 'cogs') {
+                    $cogs += $amt;
+                } elseif ($cat === 'opex') {
+                    $opex += $amt;
+                } elseif ($cat === 'other_income') {
+                    $otherNet += $amt;
+                } elseif ($cat === 'other_expense') {
+                    $otherNet -= $amt;
+                }
+            }
+
+            return [
+                'outlet_rev' => $outletRev,
+                'disc_rev' => $discRev,
+                'cogs' => $cogs,
+                'opex' => $opex,
+                'net' => $outletRev + $discRev - $cogs - $opex + $otherNet,
+            ];
+        };
+
+        $abcM = $splitMetrics($abcPnlRecords);
+        $ccodM = $splitMetrics($ccodPnlRows);
+
+        $outletRevDpp = $abcM['outlet_rev'] + $ccodM['outlet_rev'];
+        $ppnKeluaran = round($outletRevDpp * 0.11, 2);
+        $discRev = $abcM['disc_rev'] + $ccodM['disc_rev'];
+        $totCogs = $abcM['cogs'] + $ccodM['cogs'];
+        $totNet = $abcM['net'] + $ccodM['net'];
+
+        $this->mutateTempBsRow($bsRows, 'asset', '1102', 'Kas di Bank', (float) $bsMeta['bank_delta'], true, 'Delta bersih mutasi '.count($bsMeta['bank_accounts']).' rekening bank MJSM/CCOD');
+
+        $arDelta = round(($outletRevDpp + $ppnKeluaran) - (float) $bsMeta['bank_sales_in'], 2);
+        $this->mutateTempBsRow($bsRows, 'asset', '1103', 'Piutang Outlet', $arDelta, true, 'Penjualan outlet bruto (+PPN 11%) dikurangi setoran bank');
+
+        if ((float) $bsMeta['bank_claim_abc_in'] >= 0.01) {
+            $this->mutateTempBsRow($bsRows, 'asset', '1104', 'Piutang Claim kpd HAI', -(float) $bsMeta['bank_claim_abc_in'], true, 'Pencairan klaim ABC masuk rekening Bank');
+        }
+
+        $ccodBankClaim = (float) $bsMeta['bank_claim_ccod_in'];
+        $ccodRekapClaim = (float) $bsMeta['claim_ccod_rekap_paid'];
+        $ccodRebateCnOffset = max(0.0, $ccodRekapClaim - $ccodBankClaim);
+        $accruedClaimDelta = round($discRev - max($ccodBankClaim, $ccodRekapClaim), 2);
+        if (abs($accruedClaimDelta) >= 0.01) {
+            $this->mutateTempBsRow($bsRows, 'asset', '1109', 'Pendapatan yang masih harus diterima', $accruedClaimDelta, true, 'Akrual diskon principal & CCOD Cola P&L dikurangi pencairan klaim CCOD');
+        }
+
+        $totPurchDpp = (float) $bsMeta['abc_purch_dpp'] + (float) $bsMeta['ccod_purch_dpp'];
+        $totPurchPpn = (float) $bsMeta['abc_purch_ppn'] + (float) $bsMeta['ccod_purch_ppn'];
+        $totPurchGross = (float) $bsMeta['abc_purch_dpp'] + (float) $bsMeta['abc_purch_ppn'] + (float) $bsMeta['ccod_purch_tot'];
+
+        $invDelta = $bsMeta['has_purchase'] ? round($totPurchDpp - $totCogs, 2) : round(-$totCogs, 2);
+        $this->mutateTempBsRow($bsRows, 'asset', '1106', 'Persediaan Barang Dagang Good', $invDelta, true, $bsMeta['has_purchase'] ? 'Pembelian DO (DPP) dikurangi HPP/COGS P&L' : 'Pemakaian persediaan (HPP/COGS P&L)');
+
+        $apDelta = ($bsMeta['has_purchase'] ? $totPurchGross : 0.0) - (float) $bsMeta['bank_principal_paid'] - $ccodRebateCnOffset;
+        $this->mutateTempBsRow($bsRows, 'liability', '2101', 'Hutang Dagang', round($apDelta, 2), true, 'Pembelian DO (incl. PPN) dikurangi pembayaran Bank & potongan CN klaim CCOD');
+
+        $taxDelta = $ppnKeluaran - ($bsMeta['has_purchase'] ? $totPurchPpn : 0.0) - (float) $bsMeta['bank_tax_paid'];
+        $this->mutateTempBsRow($bsRows, 'liability', '2102', 'Hutang Pajak', round($taxDelta, 2), true, 'PPN Keluaran dikurangi PPN Masukan Pembelian & setoran pajak Bank');
+
+        $otherLiabDelta = (float) $bsMeta['bank_other_in'] - (float) $bsMeta['bank_other_out'] - (float) $bsMeta['bank_opex_ho_paid'];
+        if (abs($otherLiabDelta) >= 0.01) {
+            $this->mutateTempBsRow($bsRows, 'liability', '2103', 'Hutang Lancar Lainnya', round($otherLiabDelta, 2), true, 'Pembayaran gaji/HO & mutasi non-dagang pada rekening Bank');
+        }
+
+        if (abs($totNet) >= 0.01) {
+            $this->mutateTempBsRow($bsRows, 'equity', '3202', 'Laba tahun berjalan', round($totNet, 2), true, 'Laba (Rugi) gabungan P&L ABC + CCOD periode berjalan');
+        }
+
+        foreach ($bsRows as $bsRow) {
+            $this->addAggregated(
+                $aggregated,
+                'abc',
+                'MJSM',
+                $targetPeriod,
+                'balance_sheet',
+                $bsRow['category'],
+                $bsRow['account_code'],
+                $bsRow['account_name'],
+                (float) $bsRow['amount'],
+                $bsRow['notes']
+            );
+        }
+
+        foreach ($bsMeta['bs_files_summary'] as $summaryLine) {
+            $filesSummary[] = $summaryLine;
+        }
+        if ($bsMeta['has_purchase']) {
+            $filesSummary[] = 'Data Master Pembelian DO: ABC DPP Rp '.number_format($bsMeta['abc_purch_dpp'], 0, ',', '.').', CCOD DPP Rp '.number_format($bsMeta['ccod_purch_dpp'], 0, ',', '.').' (PPN Masukan Rp '.number_format($totPurchPpn, 0, ',', '.').').';
+        }
+
+        $ccodStatusMsg = empty($ccodPnlRows)
+            ? 'Data P&L CCOD belum ditemukan di DB maupun berkas upload — disarankan upload PL ACCURATE CCOD di kartu CCOD terlebih dahulu sebelum membentuk Neraca Gabungan.'
+            : ($ccodPnlSource === 'db'
+                ? 'Laba/Omset/HPP CCOD (Rp '.number_format($ccodM['net'], 0, ',', '.').') otomatis digabungkan dari data P&L CCOD periode ini di database.'
+                : 'Laba/Omset/HPP CCOD (Rp '.number_format($ccodM['net'], 0, ',', '.').') ikut digabungkan langsung dari file PL ACCURATE CCOD.');
+        $info[] = $ccodStatusMsg;
+
+        $warnings[] = 'Neraca Sementara Gabungan CCOD x ABC disusun dari saldo akhir bulan lalu + delta Bank ('
+            .count($bsMeta['bank_accounts'])
+            .' rekening), Omset/COGS/Laba gabungan ABC + CCOD, '
+            .($bsMeta['has_purchase'] ? 'Pembelian DO & PPN Masukan Data Master .zip, ' : 'pemakaian stok HPP (tanpa .zip DO), ')
+            .'& pencairan Klaim. Selisih Aktiva vs Pasiva yang masih muncul wajar karena Kas Kecil depo, beda waktu akrual OPEX vs kas bank, transfer antarbank dalam perjalanan, & penyusutan closing belum final.';
     }
 
     /**
