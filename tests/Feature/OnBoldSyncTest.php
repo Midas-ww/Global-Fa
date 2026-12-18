@@ -196,4 +196,114 @@ class OnBoldSyncTest extends TestCase
         $response->assertSee('dash_onbold_db');
         $response->assertSee('Sinkron On Bold');
     }
+
+    public function test_onbold_sync_resolves_pnl_period_from_period_year_and_month_when_period_date_is_next_month(): void
+    {
+        Config::set('database.connections.mysql_onbold', [
+            'driver' => 'sqlite',
+            'database' => ':memory:',
+            'prefix' => '',
+        ]);
+        DB::purge('mysql_onbold');
+
+        $schema = Schema::connection('mysql_onbold');
+        $schema->create('balance_sheet_records', function (Blueprint $table) {
+            $table->id();
+            $table->date('period_date');
+            $table->string('entity')->default('MEKAR JAYA MULTI INDO');
+            $table->string('dist_name')->default('MJM ROKOK TEGAL');
+            $table->string('account_code');
+            $table->string('account_name');
+            $table->string('category');
+            $table->string('sub_category')->nullable();
+            $table->decimal('amount', 18, 2)->default(0);
+            $table->text('description')->nullable();
+            $table->timestamps();
+        });
+        $schema->create('cost_pnl_records', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedSmallInteger('period_year');
+            $table->unsignedTinyInteger('period_month');
+            $table->date('period_date');
+            $table->string('month_name');
+            $table->string('entity')->default('MEKAR JAYA MULTI INDO');
+            $table->string('dist_name')->default('MJM ROKOK TEGAL');
+            $table->string('account_code');
+            $table->string('account_name');
+            $table->string('category');
+            $table->string('sub_category')->nullable();
+            $table->decimal('amount', 18, 2)->default(0);
+            $table->text('description')->nullable();
+            $table->timestamps();
+        });
+
+        // Simulate real HeidiSQL case: October P&L has period_date=2026-11-24, November P&L has period_date=2026-12-15
+        DB::connection('mysql_onbold')->table('cost_pnl_records')->insert([
+            [
+                'period_year' => 2026, 'period_month' => 10, 'period_date' => '2026-11-24', 'month_name' => 'Oktober',
+                'entity' => 'MEKAR JAYA MULTI INDO', 'dist_name' => 'MJM ROKOK TEGAL',
+                'account_code' => '410.01.010', 'account_name' => 'PENJUALAN', 'category' => 'revenue',
+                'sub_category' => 'penjualan_reguler', 'amount' => 2500000000.00, 'description' => 'Sales Okt',
+            ],
+            [
+                'period_year' => 2026, 'period_month' => 11, 'period_date' => '2026-12-15', 'month_name' => 'November',
+                'entity' => 'MEKAR JAYA MULTI INDO', 'dist_name' => 'MJM ROKOK TEGAL',
+                'account_code' => '410.01.010', 'account_name' => 'PENJUALAN', 'category' => 'revenue',
+                'sub_category' => 'penjualan_reguler', 'amount' => 3100000000.00, 'description' => 'Sales Nov',
+            ],
+        ]);
+        DB::connection('mysql_onbold')->table('balance_sheet_records')->insert([
+            [
+                'period_date' => '2026-10-31', 'entity' => 'MEKAR JAYA MULTI INDO', 'dist_name' => 'MJM ROKOK TEGAL',
+                'account_code' => '111.01.010', 'account_name' => 'KAS BESAR', 'category' => 'aktiva_lancar',
+                'sub_category' => 'kas', 'amount' => 100000000.00, 'description' => 'KAS',
+            ],
+        ]);
+
+        // Seed stale 2026-12-01 record left behind by the previous bug
+        GlobalFinancialRecord::create([
+            'business_unit_code' => 'onbold',
+            'entity_code' => 'MJM_ROKOK_TEGAL',
+            'period' => '2026-12-01',
+            'report_type' => 'pnl',
+            'category' => 'revenue',
+            'account_code' => '410.01.010',
+            'account_name' => 'PENJUALAN',
+            'amount' => 999999.00,
+            'status' => 'running',
+            'source_type' => 'database_sync',
+        ]);
+
+        $service = new OnBoldSyncService;
+        $res = $service->sync();
+
+        $this->assertEquals(['2026-10', '2026-11'], $res['synced_periods']);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'onbold',
+            'period' => '2026-10-01',
+            'report_type' => 'pnl',
+            'amount' => 2500000000.00,
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'onbold',
+            'period' => '2026-11-01',
+            'report_type' => 'pnl',
+            'amount' => 3100000000.00,
+        ]);
+        $this->assertDatabaseMissing('global_financial_records', [
+            'business_unit_code' => 'onbold',
+            'period' => '2026-12-01',
+            'report_type' => 'pnl',
+        ]);
+
+        // Also test scoped single-month sync ('2026-10') leaves November untouched
+        $scoped = $service->sync('2026-10');
+        $this->assertEquals(['2026-10'], $scoped['synced_periods']);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'onbold',
+            'period' => '2026-11-01',
+            'report_type' => 'pnl',
+            'amount' => 3100000000.00,
+        ]);
+    }
 }
