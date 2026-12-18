@@ -417,7 +417,7 @@ class GlobalFinanceController extends Controller
         }
 
         $request->validate([
-            'file' => 'required_without:chunked_upload_id|file|mimes:xlsx,xls,csv|max:51200',
+            'file' => 'required_without:chunked_upload_id|file|extensions:xlsx,xls,xlsm,csv|mimes:xlsx,xls,xlsm,csv,xml,html,txt|max:51200',
             'chunked_upload_id' => 'required_without:file|uuid',
             'type' => 'required|string',
         ]);
@@ -493,7 +493,7 @@ class GlobalFinanceController extends Controller
         }
 
         $request->validate([
-            'file' => 'required_without:chunked_upload_id|file|mimes:xlsx,xls,csv|max:51200', // max 50MB
+            'file' => 'required_without:chunked_upload_id|file|extensions:xlsx,xls,xlsm,csv|mimes:xlsx,xls,xlsm,csv,xml,html,txt|max:51200', // max 50MB
             'chunked_upload_id' => 'required_without:file|uuid',
             'type' => 'required|string',
             'overwrite' => 'nullable|boolean',
@@ -1322,7 +1322,7 @@ class GlobalFinanceController extends Controller
             'date_to' => 'nullable|date',
             'filter_period' => 'nullable|boolean',
             'files' => 'required_without:chunked_upload_ids|array',
-            'files.*' => 'required|file|mimes:xlsx,xls,xlsm,csv,zip|max:153600',
+            'files.*' => 'required|file|extensions:xlsx,xls,xlsm,csv,zip|mimes:xlsx,xls,xlsm,csv,zip,xml,html,txt|max:153600',
             'chunked_upload_ids' => 'required_without:files|array',
             'chunked_upload_ids.*' => 'required|uuid',
         ]);
