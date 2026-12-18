@@ -23,10 +23,17 @@ class OnBoldSyncService
         $pnlQuery = $conn->table('cost_pnl_records')->orderBy('period_date')->orderBy('id');
         $bsQuery = $conn->table('balance_sheet_records')->orderBy('period_date')->orderBy('id');
 
-        if ($targetPeriod && strtolower($targetPeriod) !== 'all') {
-            $startOfMonth = Carbon::createFromFormat('Y-m', $targetPeriod)->startOfMonth()->format('Y-m-d');
-            $endOfMonth = Carbon::createFromFormat('Y-m', $targetPeriod)->endOfMonth()->format('Y-m-d');
-            $pnlQuery->whereBetween('period_date', [$startOfMonth, $endOfMonth]);
+        $isScopedPeriod = $targetPeriod !== null && trim($targetPeriod) !== '' && strtolower(trim($targetPeriod)) !== 'all';
+        $scopedPeriodDate = null;
+
+        if ($isScopedPeriod) {
+            $targetCarbon = Carbon::createFromFormat('Y-m', $targetPeriod);
+            $startOfMonth = $targetCarbon->copy()->startOfMonth()->format('Y-m-d');
+            $endOfMonth = $targetCarbon->copy()->endOfMonth()->format('Y-m-d');
+            $scopedPeriodDate = $startOfMonth;
+
+            $pnlQuery->where('period_year', (int) $targetCarbon->year)
+                ->where('period_month', (int) $targetCarbon->month);
             $bsQuery->whereBetween('period_date', [$startOfMonth, $endOfMonth]);
         }
 
@@ -57,7 +64,7 @@ class OnBoldSyncService
                 continue;
             }
 
-            $periodDate = Carbon::parse($row->period_date)->startOfMonth()->format('Y-m-d');
+            $periodDate = $this->resolvePnlPeriodDate($row);
             $distName = trim((string) ($row->dist_name ?? 'MJM ROKOK TEGAL')) ?: 'MJM ROKOK TEGAL';
             $entityCode = $this->normalizeEntityCode($distName);
             $discoveredEntities[$entityCode] = $distName;
@@ -88,7 +95,7 @@ class OnBoldSyncService
                 continue;
             }
 
-            $periodDate = Carbon::parse($row->period_date)->startOfMonth()->format('Y-m-d');
+            $periodDate = $this->resolvePnlPeriodDate($row);
             $distName = trim((string) ($row->dist_name ?? 'MJM ROKOK TEGAL')) ?: 'MJM ROKOK TEGAL';
             $entityCode = $this->normalizeEntityCode($distName);
             $discoveredEntities[$entityCode] = $distName;
@@ -132,17 +139,24 @@ class OnBoldSyncService
         $syncedPeriods = [];
         $totalInserted = 0;
 
-        DB::transaction(function () use ($groupedRecords, &$syncedPeriods, &$totalInserted) {
+        DB::transaction(function () use ($groupedRecords, $isScopedPeriod, $scopedPeriodDate, &$syncedPeriods, &$totalInserted): void {
+            if (! $isScopedPeriod) {
+                GlobalFinancialRecord::query()
+                    ->where('business_unit_code', 'onbold')
+                    ->where('source_type', 'database_sync')
+                    ->delete();
+            } elseif ($scopedPeriodDate !== null) {
+                GlobalFinancialRecord::query()
+                    ->where('business_unit_code', 'onbold')
+                    ->where('source_type', 'database_sync')
+                    ->whereDate('period', $scopedPeriodDate)
+                    ->delete();
+            }
+
             foreach ($groupedRecords as $periodDate => $byEntity) {
                 $syncedPeriods[] = substr($periodDate, 0, 7);
 
                 foreach ($byEntity as $entityCode => $records) {
-                    GlobalFinancialRecord::query()
-                        ->where('business_unit_code', 'onbold')
-                        ->where('entity_code', $entityCode)
-                        ->where('period', $periodDate)
-                        ->delete();
-
                     foreach (array_chunk($records, 200) as $chunk) {
                         GlobalFinancialRecord::insert($chunk);
                     }
@@ -161,6 +175,20 @@ class OnBoldSyncService
             'records_count' => $totalInserted,
             'entities' => array_keys($discoveredEntities),
         ];
+    }
+
+    /**
+     * Tentukan awal bulan (YYYY-MM-01) untuk baris `cost_pnl_records` dari `period_year` + `period_month` (atau fallback `period_date`).
+     */
+    protected function resolvePnlPeriodDate(object $row): string
+    {
+        $year = (int) ($row->period_year ?? 0);
+        $month = (int) ($row->period_month ?? 0);
+        if ($year >= 2000 && $month >= 1 && $month <= 12) {
+            return sprintf('%04d-%02d-01', $year, $month);
+        }
+
+        return Carbon::parse($row->period_date)->startOfMonth()->format('Y-m-d');
     }
 
     /**
