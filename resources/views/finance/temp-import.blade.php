@@ -72,7 +72,7 @@
                 <div class="space-y-1">
                     <div class="flex items-center justify-between gap-2">
                         <span class="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-slate-100 text-slate-700 border border-slate-200">
-                            {{ $mInfo['business_unit_code'] ? strtoupper($mInfo['business_unit_code']) : 'ALL EXCEL' }}
+                            {{ $mInfo['badge'] ?? ($mInfo['business_unit_code'] ? strtoupper($mInfo['business_unit_code']) : 'ALL EXCEL') }}
                         </span>
                         <i data-lucide="{{ $mKey === 'universal' ? 'file-spreadsheet' : 'layers' }}" class="w-4 h-4 text-[#ca8a04]"></i>
                     </div>
@@ -559,6 +559,11 @@ const TEMP_MODE_HINTS = {
         multi: true,
         headline: 'Pilih KAS BESAR HO SANGRIA RESTO.xlsx + MUTASI REKENING gabungan Mba Vio',
         hint: 'Mengambil omset PENDAPATAN, belanja Gudang/Mba Ulil (COGS), & biaya Bank/BPJS/THR/MDR Sangria (otomatis skip 100% IQOS & Mohala)'
+    },
+    mjsm: {
+        multi: true,
+        headline: 'Pilih PL ABC (.xlsx), PL Accurate CCOD (.xls), dan/atau Bank + .zip Data Master + Klaim',
+        hint: 'Bisa upload parsial salah satu saja (mis. hanya ABC → hanya ABC terupdate, hanya CCOD → hanya CCOD terupdate) atau upload gabungan + Bank sekaligus untuk P&L ABC + P&L CCOD + Neraca CCOD × ABC'
     },
     abc: {
         multi: true,

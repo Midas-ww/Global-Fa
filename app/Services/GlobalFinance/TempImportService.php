@@ -79,19 +79,12 @@ class TempImportService
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
-            'abc' => [
-                'code' => 'abc',
+            'mjsm' => [
+                'code' => 'mjsm',
                 'business_unit_code' => 'abc',
-                'title' => 'ABC / Heinz (+ Neraca CCOD x ABC)',
-                'subtitle' => 'Upload PL NOVEMBER 2026 (.xlsx) untuk P&L ABC, + opsional file Bank, Rekap Klaim, & .zip Data Master untuk menyusun Neraca Sementara CCOD x ABC',
-                'accepts_multiple' => true,
-                'supports_date_range' => false,
-            ],
-            'ccod' => [
-                'code' => 'ccod',
-                'business_unit_code' => 'ccod',
-                'title' => 'CCOD / Coca-Cola (Data Master)',
-                'subtitle' => 'Upload PL ACCURATE CCOD (.xls) untuk P&L lengkap 12 depo + OPEX, atau .zip Data Master & HPP CCOD',
+                'badge' => 'CCOD × ABC',
+                'title' => 'CCOD x ABC (PT MJSM — Satu Tempat)',
+                'subtitle' => 'Upload PL ABC, PL Accurate CCOD, dan/atau Bank + .zip Data Master + Klaim (bisa update salah satu saja atau semua sekaligus)',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -145,6 +138,7 @@ class TempImportService
             'sangria' => $this->previewMbaVioUnitFiles('sangria', 'SANGRIA', $files, $targetPeriod, $dateFrom, $dateTo),
             'abc' => $this->previewAbcMasterFiles($files, $targetPeriod),
             'ccod' => $this->previewCcodMasterFiles($files, $targetPeriod),
+            'mjsm' => $this->previewAbcMasterFiles($files, $targetPeriod, true),
             'xtrans' => $this->previewXtransFiles($files, $targetPeriod, ! empty($options['filter_period'])),
             'universal' => $this->previewUniversalTemplate(
                 $files[0],
@@ -2886,13 +2880,15 @@ class TempImportService
      * @param  array<int, array{path: string, name: string}>  $files
      * @return array<string, mixed>
      */
-    protected function previewAbcMasterFiles(array $files, string $targetPeriod): array
+    protected function previewAbcMasterFiles(array $files, string $targetPeriod, bool $includeCcodInOutput = false): array
     {
         $targetYm = substr($targetPeriod, 0, 7);
         $entityTotals = [];
         $hppTotals = [];
         $hppFilenames = [];
         $exportedPnl = null;
+        $ccodExportedPnl = null;
+        $hasCcodHppOrRawBranch = false;
         $seenHashes = [];
         $processedFiles = 0;
         $bsMeta = [
@@ -2929,6 +2925,8 @@ class TempImportService
             &$hppTotals,
             &$hppFilenames,
             &$exportedPnl,
+            &$ccodExportedPnl,
+            &$hasCcodHppOrRawBranch,
             &$seenHashes,
             &$processedFiles,
             &$bsMeta
@@ -2949,6 +2947,7 @@ class TempImportService
                 if ($bsMeta['ccod_pnl_from_file'] === null && str_contains(strtoupper($virtualPath), 'CCOD')) {
                     $parsedCcodPnl = $this->tryParseCcodExportedPnlSpreadsheet($localPath, $virtualPath, $targetPeriod);
                     if ($parsedCcodPnl !== null) {
+                        $ccodExportedPnl = $parsedCcodPnl;
                         $bsMeta['ccod_pnl_from_file'] = $parsedCcodPnl['records'];
                         $bsMeta['bs_files_summary'][] = basename($virtualPath).': P&L CCOD ikut dihitung ke Laba Berjalan & Piutang Neraca CCOD x ABC.';
                         $processedFiles++;
@@ -2964,6 +2963,11 @@ class TempImportService
                 }
 
                 if (str_contains(strtoupper($virtualPath), 'CCOD')) {
+                    $upperBase = strtoupper(basename($virtualPath));
+                    if (str_contains($upperBase, 'HPP') || str_contains($upperBase, 'SALES')) {
+                        $hasCcodHppOrRawBranch = true;
+                    }
+
                     return;
                 }
 
@@ -3097,8 +3101,56 @@ class TempImportService
             $this->appendMjsmHppToPreview($aggregated, $filesSummary, $info, $warnings, 'abc', $targetPeriod, $targetYm, array_keys($entityTotals), $hppTotals, $hppFilenames);
         }
 
+        if ($includeCcodInOutput && $ccodExportedPnl !== null) {
+            foreach ($ccodExportedPnl['records'] as $rec) {
+                $k = implode('|', [
+                    $rec['business_unit_code'],
+                    $rec['entity_code'],
+                    $rec['period'],
+                    $rec['report_type'],
+                    $rec['category'],
+                    $rec['account_code'],
+                    $rec['account_name'],
+                ]);
+                $aggregated[$k] = $rec;
+            }
+            $filesSummary = array_merge($filesSummary, $ccodExportedPnl['files_summary']);
+            $info = array_merge($info, $ccodExportedPnl['info']);
+            $warnings = array_merge($warnings, $ccodExportedPnl['warnings']);
+        } elseif ($includeCcodInOutput && $hasCcodHppOrRawBranch && $ccodExportedPnl === null) {
+            try {
+                $rawCcod = $this->previewCcodMasterFiles($files, $targetPeriod);
+                foreach ($rawCcod['records'] as $rec) {
+                    $k = implode('|', [
+                        $rec['business_unit_code'],
+                        $rec['entity_code'],
+                        $rec['period'],
+                        $rec['report_type'],
+                        $rec['category'],
+                        $rec['account_code'],
+                        $rec['account_name'],
+                    ]);
+                    $aggregated[$k] = $rec;
+                }
+                $bsMeta['ccod_pnl_from_file'] = $rawCcod['records'];
+                $filesSummary = array_merge($filesSummary, $rawCcod['files_summary']);
+                $info = array_merge($info, $rawCcod['info']);
+                $warnings = array_merge($warnings, $rawCcod['warnings']);
+            } catch (\Throwable) {
+                // Abaikan jika berkas CCOD pada bundle tidak membentuk P&L
+            }
+        }
+
         if ($bsMeta['has_bank']) {
             $this->appendMjsmTempBalanceSheet($aggregated, $targetPeriod, $bsMeta, $filesSummary, $info, $warnings);
+        }
+
+        if (empty($aggregated) && $includeCcodInOutput) {
+            try {
+                return $this->previewCcodMasterFiles($files, $targetPeriod);
+            } catch (\Throwable) {
+                // Lanjut ke fallback universal
+            }
         }
 
         if (empty($aggregated)) {
@@ -3107,12 +3159,24 @@ class TempImportService
                 return $fallback;
             }
 
-            throw new \InvalidArgumentException("Tidak ditemukan transaksi Penjualan/Retur, HPP, maupun PL Export ABC pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
+            throw new \InvalidArgumentException("Tidak ditemukan transaksi ABC, CCOD, Bank, maupun PL Export MJSM pada periode {$targetYm} dari {$processedFiles} berkas yang diperiksa.");
         }
 
+        $hasAbcOrBs = false;
+        foreach ($aggregated as $row) {
+            if (($row['business_unit_code'] ?? '') === 'abc') {
+                $hasAbcOrBs = true;
+                break;
+            }
+        }
+
+        $filesSummary = array_values(array_unique($filesSummary));
+        $info = array_values(array_unique($info));
+        $warnings = array_values(array_unique($warnings));
+
         return [
-            'mode' => 'abc',
-            'business_unit_code' => 'abc',
+            'mode' => $includeCcodInOutput ? 'mjsm' : 'abc',
+            'business_unit_code' => $hasAbcOrBs ? 'abc' : 'ccod',
             'period' => $targetPeriod,
             'date_range' => null,
             'files_summary' => $filesSummary,
@@ -3185,7 +3249,7 @@ class TempImportService
         try {
             foreach ($spreadsheet->getAllSheets() as $sheet) {
                 $highestRow = $sheet->getHighestDataRow();
-                if ($highestRow < 5) {
+                if ($highestRow < 3) {
                     continue;
                 }
 
@@ -3628,8 +3692,24 @@ class TempImportService
         $bsRows = $cf['rows'];
         $abcPnlRecords = array_values(array_filter(
             $aggregated,
-            fn (array $r): bool => $r['period'] === $targetPeriod && ($r['report_type'] ?? 'pnl') === 'pnl'
+            fn (array $r): bool => ($r['business_unit_code'] ?? 'abc') === 'abc'
+                && $r['period'] === $targetPeriod
+                && ($r['report_type'] ?? 'pnl') === 'pnl'
         ));
+        if (empty($abcPnlRecords)) {
+            $abcPnlRecords = GlobalFinancialRecord::query()
+                ->where('business_unit_code', 'abc')
+                ->where('report_type', 'pnl')
+                ->whereDate('period', $targetPeriod)
+                ->get(['category', 'account_code', 'account_name', 'amount'])
+                ->map(fn ($r): array => [
+                    'category' => (string) $r->category,
+                    'account_code' => (string) ($r->account_code ?? ''),
+                    'account_name' => (string) $r->account_name,
+                    'amount' => (float) $r->amount,
+                ])
+                ->all();
+        }
 
         // Ambil kontribusi P&L CCOD dari file yang ikut diupload, atau otomatis dari DB periode target jika sudah diupload di mode CCOD
         $ccodPnlSource = 'uploaded';
