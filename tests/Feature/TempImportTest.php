@@ -1400,6 +1400,162 @@ XML;
         }
     }
 
+    public function test_unified_mjsm_mode_supports_partial_abc_only_ccod_only_and_combined_updates(): void
+    {
+        // Seed initial running sentinel data + Oct BS baseline
+        foreach ([
+            ['bu' => 'abc', 'entity' => 'ABC_SMG', 'cat' => 'revenue', 'code' => '4000-01-01', 'name' => 'Penjualan Reguler', 'amt' => 50000000, 'rt' => 'pnl', 'period' => '2026-11-01', 'status' => 'running', 'src' => 'excel_temp'],
+            ['bu' => 'ccod', 'entity' => 'CCOD_SMG', 'cat' => 'revenue', 'code' => '4000-01-01', 'name' => 'Penjualan Reguler', 'amt' => 80000000, 'rt' => 'pnl', 'period' => '2026-11-01', 'status' => 'running', 'src' => 'excel_temp'],
+            ['bu' => 'abc', 'entity' => 'MJSM', 'cat' => 'asset', 'code' => '1102', 'name' => 'Kas di Bank', 'amt' => 500000000, 'rt' => 'balance_sheet', 'period' => '2026-10-01', 'status' => 'final', 'src' => 'excel_upload'],
+            ['bu' => 'abc', 'entity' => 'MJSM', 'cat' => 'liability', 'code' => '2101', 'name' => 'Hutang Dagang', 'amt' => 200000000, 'rt' => 'balance_sheet', 'period' => '2026-10-01', 'status' => 'final', 'src' => 'excel_upload'],
+            ['bu' => 'abc', 'entity' => 'MJSM', 'cat' => 'equity', 'code' => '3101', 'name' => 'Modal', 'amt' => 300000000, 'rt' => 'balance_sheet', 'period' => '2026-10-01', 'status' => 'final', 'src' => 'excel_upload'],
+            ['bu' => 'abc', 'entity' => 'MJSM', 'cat' => 'equity', 'code' => '3202', 'name' => 'Laba tahun berjalan', 'amt' => 0, 'rt' => 'balance_sheet', 'period' => '2026-10-01', 'status' => 'final', 'src' => 'excel_upload'],
+        ] as $seed) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => $seed['bu'],
+                'entity_code' => $seed['entity'],
+                'period' => $seed['period'],
+                'report_type' => $seed['rt'],
+                'category' => $seed['cat'],
+                'account_code' => $seed['code'],
+                'account_name' => $seed['name'],
+                'amount' => $seed['amt'],
+                'status' => $seed['status'],
+                'source_type' => $seed['src'],
+            ]);
+        }
+
+        // Helper builders for ABC P&L, CCOD XML P&L, and Bank XLSX
+        $makeAbc = function (string $revStr): string {
+            $b = new Spreadsheet;
+            $s = $b->getActiveSheet()->setTitle('Page 1');
+            $s->setCellValue('B4', 'Description');
+            $s->setCellValue('J4', 'SEMARANG');
+            $s->setCellValue('N4', 'PEKALONGAN');
+            $s->setCellValue('R4', 'CIREBON');
+            $s->setCellValue('E8', 'Penjualan Reguler')->setCellValue('J8', $revStr);
+            $s->setCellValue('C22', 'Distributor Buying Price (COGS)')->setCellValue('J22', '100.000.000,00');
+            $s->setCellValue('B24', 'Total Cost of Goods Sold');
+            $s->setCellValue('F30', 'Biaya Gaji + Tunjangan Tetap')->setCellValue('J30', '10.000.000,00');
+            $s->setCellValue('B35', 'Total Operating Expenses');
+            $p = sys_get_temp_dir().'/mjsm_abc_'.uniqid().'.xlsx';
+            (new Xlsx($b))->save($p);
+
+            return $p;
+        };
+
+        $makeCcodXml = fn (string $revStr): string => <<<XML
+<?xml version="1.0"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="Page 1"><Table>
+  <Row ss:Index="3"><Cell ss:Index="2"><Data ss:Type="String">Profit &amp; Loss by Department</Data></Cell></Row>
+  <Row ss:Index="5"><Cell ss:Index="2"><Data ss:Type="String">From 01 Nov 2026 to 30 Nov 2026</Data></Cell></Row>
+  <Row ss:Index="7"><Cell ss:Index="1"><Data ss:Type="String">GL Account No.</Data></Cell></Row>
+  <Row ss:Index="8"><Cell ss:Index="13"><Data ss:Type="String">CCOD SEMARANG</Data></Cell><Cell ss:Index="15"><Data ss:Type="String">CCOD PATI</Data></Cell></Row>
+  <Row ss:Index="10"><Cell ss:Index="1"><Data ss:Type="String">4000-01-01</Data></Cell><Cell ss:Index="5"><Data ss:Type="String">Penjualan Reguler</Data></Cell><Cell ss:Index="13"><Data ss:Type="String">{$revStr}</Data></Cell></Row>
+  <Row ss:Index="11"><Cell ss:Index="1"><Data ss:Type="String">5000</Data></Cell><Cell ss:Index="5"><Data ss:Type="String">Distributor Buying Price</Data></Cell><Cell ss:Index="13"><Data ss:Type="String">90.000.000,00</Data></Cell></Row>
+  <Row ss:Index="12"><Cell ss:Index="1"><Data ss:Type="String">6000-01-001</Data></Cell><Cell ss:Index="5"><Data ss:Type="String">Biaya Gaji</Data></Cell><Cell ss:Index="13"><Data ss:Type="String">15.000.000,00</Data></Cell></Row>
+ </Table></Worksheet>
+</Workbook>
+XML;
+
+        $bankBook = new Spreadsheet;
+        $bsSheet = $bankBook->getActiveSheet()->setTitle('BCA 238-8089089');
+        $bsSheet->fromArray([
+            ['NO REK', '238-8089089'],
+            ['TGL', 'KETERANGAN', 'DEPO', 'DEBIT', 'KREDIT', 'SALDO', 'TGL PAYMENT KAS'],
+            [46326, 'SALDO AKHIR OKT', null, 0, 0, 200000000, null],
+            [46330, 'SETORAN', 'SMG', 0, 50000000, 250000000, 'Lap.Kas 04/11/2026'],
+        ]);
+        $bankPath = sys_get_temp_dir().'/mjsm_bank_'.uniqid().'.xlsx';
+        (new Xlsx($bankBook))->save($bankPath);
+
+        $abc1Path = $makeAbc('200.000.000,00');
+        $abc2Path = $makeAbc('300.000.000,00');
+
+        try {
+            // 1. ABC-only update via mjsm: updates ABC, leaves CCOD (80M) intact
+            $p1 = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+                'mode' => 'mjsm',
+                'period' => '2026-11',
+                'files' => [UploadedFile::fake()->createWithContent('PL NOVEMBER 2026.xlsx', (string) file_get_contents($abc1Path))],
+            ])->assertOk()
+                ->assertJsonPath('preview.business_unit_code', 'abc');
+
+            $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+                'business_unit_code' => $p1->json('preview.business_unit_code'),
+                'filename_label' => 'PL NOVEMBER 2026.xlsx',
+                'mode' => 'mjsm',
+                'records' => $p1->json('preview.records'),
+            ])->assertOk();
+
+            $this->assertEquals(200000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'abc')->whereDate('period', '2026-11-01')->where('category', 'revenue')->sum('amount'));
+            $this->assertEquals(80000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'ccod')->whereDate('period', '2026-11-01')->where('category', 'revenue')->sum('amount'));
+
+            // 2. CCOD-only update via mjsm: updates CCOD to 150M, leaves ABC (200M) intact
+            $p2 = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+                'mode' => 'mjsm',
+                'period' => '2026-11',
+                'files' => [UploadedFile::fake()->createWithContent('PL ACCURATE CCOD NOV 2026.xls', $makeCcodXml('150.000.000,00'))],
+            ])->assertOk()
+                ->assertJsonPath('preview.business_unit_code', 'ccod');
+
+            $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+                'business_unit_code' => $p2->json('preview.business_unit_code'),
+                'filename_label' => 'PL ACCURATE CCOD NOV 2026.xls',
+                'mode' => 'mjsm',
+                'records' => $p2->json('preview.records'),
+            ])->assertOk();
+
+            $this->assertEquals(200000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'abc')->whereDate('period', '2026-11-01')->where('category', 'revenue')->sum('amount'));
+            $this->assertEquals(150000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'ccod')->whereDate('period', '2026-11-01')->where('category', 'revenue')->sum('amount'));
+
+            // 3. Combined update (ABC 300M + CCOD 250M + Bank +50M) updates both P&Ls AND combined Balance Sheet
+            $p3 = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+                'mode' => 'mjsm',
+                'period' => '2026-11',
+                'files' => [
+                    UploadedFile::fake()->createWithContent('PL NOVEMBER 2026.xlsx', (string) file_get_contents($abc2Path)),
+                    UploadedFile::fake()->createWithContent('PL ACCURATE CCOD NOV 2026.xls', $makeCcodXml('250.000.000,00')),
+                    UploadedFile::fake()->createWithContent('ALL BANK MJSM (ABC).xlsx', (string) file_get_contents($bankPath)),
+                ],
+            ])->assertOk()
+                ->assertJsonPath('preview.business_unit_code', 'abc');
+
+            $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+                'business_unit_code' => $p3->json('preview.business_unit_code'),
+                'filename_label' => 'ALL MJSM NOV 2026',
+                'mode' => 'mjsm',
+                'records' => $p3->json('preview.records'),
+            ])->assertOk();
+
+            $this->assertEquals(300000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'abc')->whereDate('period', '2026-11-01')->where('report_type', 'pnl')->where('category', 'revenue')->sum('amount'));
+            $this->assertEquals(250000000.0, (float) GlobalFinancialRecord::where('business_unit_code', 'ccod')->whereDate('period', '2026-11-01')->where('report_type', 'pnl')->where('category', 'revenue')->sum('amount'));
+            // Combined Profit in BS 3202: ABC (300 - 100 - 10 = 190M) + CCOD (250 - 90 - 15 = 145M) = 335M
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'MJSM',
+                'period' => '2026-11-01',
+                'report_type' => 'balance_sheet',
+                'account_code' => '3202',
+                'amount' => 335000000,
+            ]);
+            // Kas di Bank 1102: 500M + 50M = 550M
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'MJSM',
+                'period' => '2026-11-01',
+                'report_type' => 'balance_sheet',
+                'account_code' => '1102',
+                'amount' => 550000000,
+            ]);
+        } finally {
+            @unlink($abc1Path);
+            @unlink($abc2Path);
+            @unlink($bankPath);
+        }
+    }
+
     public function test_database_sync_records_are_not_labeled_sementara_even_when_status_is_running(): void
     {
         GlobalBusinessUnit::firstOrCreate(
