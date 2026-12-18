@@ -90,7 +90,7 @@ class TempImportService
                 'code' => 'ccod',
                 'business_unit_code' => 'ccod',
                 'title' => 'CCOD / Coca-Cola (Data Master)',
-                'subtitle' => 'Upload .zip Data Master All Depo / per cabang CCOD (.zip, .csv, .xlsx) + opsional HPP CCOD (.xls/.xlsx)',
+                'subtitle' => 'Upload PL ACCURATE CCOD (.xls) untuk P&L lengkap 12 depo + OPEX, atau .zip Data Master & HPP CCOD',
                 'accepts_multiple' => true,
                 'supports_date_range' => false,
             ],
@@ -2994,6 +2994,10 @@ class TempImportService
         }
 
         ksort($entityTotals);
+        if ($exportedPnl !== null) {
+            return $exportedPnl;
+        }
+
         $aggregated = [];
         $filesSummary = [];
         foreach ($entityTotals as $entityCode => $totals) {
@@ -3413,6 +3417,7 @@ class TempImportService
         $entityTotals = [];
         $hppTotals = [];
         $hppFilenames = [];
+        $exportedPnl = null;
         $seenHppHashes = [];
         $seenLines = [];
         $dedupSkipped = 0;
@@ -3456,13 +3461,24 @@ class TempImportService
         };
 
         $this->collectRawStreamsFromInputs($files, function (string $virtualPath, string $localPath, string $ext) use (
+            $targetPeriod,
             $consumeSalesRow,
             &$hppTotals,
             &$hppFilenames,
+            &$exportedPnl,
             &$seenHppHashes
         ): void {
             if (! in_array($ext, ['csv', 'xlsx', 'xls', 'xlsm'], true)) {
                 return;
+            }
+
+            if ($ext !== 'csv' && $exportedPnl === null) {
+                $parsedPnl = $this->tryParseCcodExportedPnlSpreadsheet($localPath, $virtualPath, $targetPeriod);
+                if ($parsedPnl !== null) {
+                    $exportedPnl = $parsedPnl;
+
+                    return;
+                }
             }
 
             if ($ext === 'csv') {
@@ -3524,6 +3540,10 @@ class TempImportService
         });
 
         ksort($entityTotals);
+        if ($exportedPnl !== null) {
+            return $exportedPnl;
+        }
+
         $aggregated = [];
         $filesSummary = [];
         foreach ($entityTotals as $entityCode => $totals) {
@@ -3556,6 +3576,237 @@ class TempImportService
             'period' => $targetPeriod,
             'date_range' => null,
             'files_summary' => $filesSummary,
+            'info' => $info,
+            'warnings' => $warnings,
+            'records' => array_values($aggregated),
+        ];
+    }
+
+    /**
+     * Parse P&L export Accurate multi-cabang CCOD (.xls SpreadsheetML XML 2003 / .xlsx) yang memiliki 2 baris header cabang.
+     *
+     * @return array<string, mixed>|null
+     */
+    protected function tryParseCcodExportedPnlSpreadsheet(string $localPath, string $virtualPath, string $targetPeriod): ?array
+    {
+        $size = @filesize($localPath);
+        if ($size === false || $size === 0 || $size > 5 * 1024 * 1024) {
+            return null;
+        }
+
+        $fp = @fopen($localPath, 'rb');
+        if ($fp === false) {
+            return null;
+        }
+        $head = (string) @fread($fp, 512);
+        fclose($fp);
+
+        $isXmlSpreadsheet = str_contains($head, '<?xml') || str_contains($head, 'urn:schemas-microsoft-com:office:spreadsheet');
+        $isBinaryXls = str_starts_with($head, "\xD0\xCF\x11\xE0");
+        if (! $this->isZipXlsx($localPath) && ! $isXmlSpreadsheet && ! $isBinaryXls) {
+            return null;
+        }
+
+        try {
+            $reader = IOFactory::createReaderForFile($localPath);
+            if (method_exists($reader, 'setReadDataOnly')) {
+                $reader->setReadDataOnly(true);
+            }
+            $spreadsheet = $reader->load($localPath);
+        } catch (\Throwable) {
+            return null;
+        }
+
+        $aggregated = [];
+        $activeEntities = [];
+        $warnings = [];
+        $detectedFilePeriod = null;
+        $hasDepresiasi = false;
+        $hasSewaGudang = false;
+        $totalRev = 0.0;
+        $totalCogs = 0.0;
+        $totalOpex = 0.0;
+
+        try {
+            foreach ($spreadsheet->getAllSheets() as $sheet) {
+                $highestRow = min((int) $sheet->getHighestDataRow(), 500);
+                $highestColIdx = min(
+                    Coordinate::columnIndexFromString((string) $sheet->getHighestDataColumn()),
+                    85
+                );
+                if ($highestRow < 10 || $highestColIdx < 13) {
+                    continue;
+                }
+
+                $glHeaderRow = null;
+                $maxDeptHeaderRow = 0;
+                $deptCols = [];
+                $hasPnlTitle = false;
+
+                $headerScanLimit = min($highestRow, 22);
+                for ($r = 1; $r <= $headerScanLimit; $r++) {
+                    for ($c = 1; $c <= $highestColIdx; $c++) {
+                        $colLetter = Coordinate::stringFromColumnIndex($c);
+                        $rawVal = $sheet->getCell("{$colLetter}{$r}")->getValue();
+                        if (! is_string($rawVal) || trim($rawVal) === '') {
+                            continue;
+                        }
+                        $text = $this->normalizeMjsmLabel($rawVal);
+                        $upper = strtoupper($text);
+
+                        if ($c <= 6 && $detectedFilePeriod === null && preg_match('/^From\s+\d{1,2}\s+([A-Za-z]+)\s+(\d{4})\b/i', $text, $m) === 1) {
+                            $detectedFilePeriod = $this->extractPeriodFromFilename($m[1].' '.$m[2]);
+                        }
+                        if (str_contains($upper, 'PROFIT & LOSS')) {
+                            $hasPnlTitle = true;
+                        }
+                        if ($c === 1 && str_starts_with($upper, 'GL ACCOUNT NO')) {
+                            $glHeaderRow = $r;
+                        }
+                        if ($c >= 12 && str_starts_with($upper, 'CCOD ')) {
+                            $entityCode = $this->resolveCcodEntityFromPath($text);
+                            if ($entityCode !== 'CCOD_HO' && ! isset($deptCols[$c])) {
+                                $deptCols[$c] = $entityCode;
+                                if ($r > $maxDeptHeaderRow) {
+                                    $maxDeptHeaderRow = $r;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (! $hasPnlTitle || $glHeaderRow === null || count($deptCols) < 2) {
+                    continue;
+                }
+
+                $dataStartRow = max($glHeaderRow, $maxDeptHeaderRow) + 1;
+                $allCodes = [];
+                for ($r = $dataStartRow; $r <= $highestRow; $r++) {
+                    $code = $this->normalizeMjsmLabel((string) ($sheet->getCell("A{$r}")->getValue() ?? ''));
+                    if (preg_match('/^\d{4}(?:-\d+)*$/', $code) === 1) {
+                        $allCodes[$code] = true;
+                    }
+                }
+
+                $isParentCode = static function (string $code) use ($allCodes): bool {
+                    $prefix = $code.'-';
+                    foreach ($allCodes as $other => $_unused) {
+                        if (str_starts_with((string) $other, $prefix)) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                };
+
+                $baseName = basename($virtualPath);
+                for ($r = $dataStartRow; $r <= $highestRow; $r++) {
+                    $accCode = $this->normalizeMjsmLabel((string) ($sheet->getCell("A{$r}")->getValue() ?? ''));
+
+                    $accName = '';
+                    foreach (['E', 'F', 'G', 'H', 'I', 'J', 'K', 'B', 'C', 'D'] as $descCol) {
+                        $rawDesc = $sheet->getCell("{$descCol}{$r}")->getValue();
+                        if (is_string($rawDesc)) {
+                            $trimmed = $this->normalizeMjsmLabel($rawDesc);
+                            if ($trimmed !== '' && ! is_numeric(str_replace(['.', ',', '-', ' '], '', $trimmed))) {
+                                $accName = $trimmed;
+                                break;
+                            }
+                        }
+                    }
+
+                    if ($accCode === '' && $accName !== '' && preg_match('/^ho\s*cost\s*prorate/i', $accName) === 1) {
+                        $accCode = '6000-03-999';
+                    }
+
+                    if (preg_match('/^\d{4}(?:-\d+)*$/', $accCode) !== 1) {
+                        continue;
+                    }
+
+                    if ($isParentCode($accCode)) {
+                        continue;
+                    }
+
+                    if ($accName === '') {
+                        $accName = "Akun {$accCode}";
+                    }
+
+                    $prefix = substr($accCode, 0, 1);
+                    $cat = match ($prefix) {
+                        '4' => 'revenue',
+                        '5' => 'cogs',
+                        '8' => 'other_expense',
+                        '9' => 'other_income',
+                        default => 'opex',
+                    };
+
+                    foreach ($deptCols as $colIdx => $entityCode) {
+                        $colLetter = Coordinate::stringFromColumnIndex($colIdx);
+                        $amt = round($this->cleanIndonesianNumeric($sheet->getCell("{$colLetter}{$r}")->getValue()), 2);
+                        if (abs($amt) < 0.01) {
+                            continue;
+                        }
+
+                        if ($cat === 'revenue') {
+                            $totalRev += $amt;
+                        } elseif ($cat === 'cogs') {
+                            $totalCogs += $amt;
+                        } elseif ($cat === 'opex') {
+                            $totalOpex += $amt;
+                        }
+
+                        if (str_starts_with($accCode, '7000')) {
+                            $hasDepresiasi = true;
+                        }
+                        if ($accCode === '6000-03-002') {
+                            $hasSewaGudang = true;
+                        }
+
+                        $activeEntities[$entityCode] = true;
+                        $this->addAggregated($aggregated, 'ccod', $entityCode, $targetPeriod, 'pnl', $cat, $accCode, $accName, $amt, $baseName);
+                    }
+                }
+
+                break;
+            }
+        } finally {
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+        }
+
+        if (empty($aggregated)) {
+            return null;
+        }
+
+        $baseName = basename($virtualPath);
+        if ($detectedFilePeriod === null) {
+            $detectedFilePeriod = $this->extractPeriodFromFilename($baseName);
+        }
+        $targetYm = substr($targetPeriod, 0, 7);
+
+        if ($detectedFilePeriod !== null && $detectedFilePeriod !== $targetPeriod) {
+            $warnings[] = "Periode pada file {$baseName} terdeteksi {$detectedFilePeriod}, berbeda dari Periode Target {$targetPeriod}. Pastikan dropdown Periode Target sudah sesuai sebelum menyimpan.";
+        }
+
+        if (! $hasDepresiasi || ! $hasSewaGudang) {
+            $warnings[] = 'Biaya Depresiasi Aset, Biaya Sewa Gudang yang belum final, HO Cost Prorate, & Neraca akhir tetap menunggu laporan Closing resmi.';
+        } else {
+            $warnings[] = 'Sewa Gudang & Depresiasi cabang sudah termuat; HO Cost Prorate & Neraca akhir tetap menunggu laporan Closing resmi.';
+        }
+
+        $entityCount = count($activeEntities);
+        $info = [
+            "P&L lengkap CCOD ({$entityCount} depo aktif: Omset, Diskon, COGS/HPP, OPEX per COA, & Bunga/Pajak Bank) dimuat langsung dari {$baseName} untuk periode {$targetYm}.",
+        ];
+
+        return [
+            'mode' => 'ccod',
+            'business_unit_code' => 'ccod',
+            'period' => $targetPeriod,
+            'date_range' => null,
+            'files_summary' => [
+                "{$baseName}: P&L Accurate CCOD {$entityCount} cabang ({$targetYm}) — Rev Rp ".number_format($totalRev, 0, ',', '.').', COGS Rp '.number_format($totalCogs, 0, ',', '.').', OPEX Rp '.number_format($totalOpex, 0, ',', '.').'.',
+            ],
             'info' => $info,
             'warnings' => $warnings,
             'records' => array_values($aggregated),
