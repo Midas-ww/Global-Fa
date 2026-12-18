@@ -1066,6 +1066,156 @@ class TempImportTest extends TestCase
         ]);
     }
 
+    public function test_ccod_exported_accurate_pnl_with_split_header_rows_previews_and_commits_cleanly(): void
+    {
+        // Column indices: A=1, E=5, H=8, M=13 (CCOD PATI), S=19 (CCOD SEMARANG), W=23 (CCOD Pekalongan), BG=59 (CCOD Losarang)
+        $xml = <<<'XML'
+<?xml version="1.0"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Worksheet ss:Name="Page 1">
+  <Table>
+   <Row ss:Index="3">
+    <Cell ss:Index="2"><Data ss:Type="String">Profit &amp; Loss by Department</Data></Cell>
+   </Row>
+   <Row ss:Index="5">
+    <Cell ss:Index="2"><Data ss:Type="String">From 01 Nov 2026 to 30 Nov 2026</Data></Cell>
+   </Row>
+   <Row ss:Index="7">
+    <Cell ss:Index="1"><Data ss:Type="String">GL Account No.</Data></Cell>
+   </Row>
+   <Row ss:Index="8">
+    <Cell ss:Index="19"><Data ss:Type="String">CCOD SEMARANG</Data></Cell>
+    <Cell ss:Index="23"><Data ss:Type="String">CCOD Pekalongan</Data></Cell>
+   </Row>
+   <Row ss:Index="12">
+    <Cell ss:Index="13"><Data ss:Type="String">CCOD PATI</Data></Cell>
+    <Cell ss:Index="59"><Data ss:Type="String">CCOD Losarang</Data></Cell>
+   </Row>
+   <Row ss:Index="13">
+    <Cell ss:Index="1"><Data ss:Type="String">4000</Data></Cell>
+    <Cell ss:Index="5"><Data ss:Type="String">PENJUALAN</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">1.200.000.000,50</Data></Cell>
+    <Cell ss:Index="19"><Data ss:Type="String">950.000.000,00</Data></Cell>
+    <Cell ss:Index="23"><Data ss:Type="String">400.000.000,00</Data></Cell>
+    <Cell ss:Index="59"><Data ss:Type="String">150.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="14">
+    <Cell ss:Index="1"><Data ss:Type="String">4000-01</Data></Cell>
+    <Cell ss:Index="6"><Data ss:Type="String">Penjualan Kotor</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">1.000.000.000,50</Data></Cell>
+    <Cell ss:Index="19"><Data ss:Type="String">950.000.000,00</Data></Cell>
+    <Cell ss:Index="23"><Data ss:Type="String">400.000.000,00</Data></Cell>
+    <Cell ss:Index="59"><Data ss:Type="String">150.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="15">
+    <Cell ss:Index="1"><Data ss:Type="String">4000-01-01</Data></Cell>
+    <Cell ss:Index="7"><Data ss:Type="String">Penjualan Reguler</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">1.000.000.000,50</Data></Cell>
+    <Cell ss:Index="19"><Data ss:Type="String">950.000.000,00</Data></Cell>
+    <Cell ss:Index="23"><Data ss:Type="String">400.000.000,00</Data></Cell>
+    <Cell ss:Index="59"><Data ss:Type="String">150.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="16">
+    <Cell ss:Index="1"><Data ss:Type="String">4000-02-03</Data></Cell>
+    <Cell ss:Index="8"><Data ss:Type="String">Pendapatan atas Diskon CCOD Cola</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">200.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="17">
+    <Cell ss:Index="1"><Data ss:Type="String">5000</Data></Cell>
+    <Cell ss:Index="5"><Data ss:Type="String">Distributor Buying Price</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">900.000.000,00</Data></Cell>
+    <Cell ss:Index="19"><Data ss:Type="String">800.000.000,00</Data></Cell>
+    <Cell ss:Index="23"><Data ss:Type="String">320.000.000,00</Data></Cell>
+    <Cell ss:Index="59"><Data ss:Type="String">120.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="18">
+    <Cell ss:Index="1"><Data ss:Type="String">6000</Data></Cell>
+    <Cell ss:Index="5"><Data ss:Type="String">BEBAN OPERASIONAL</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">75.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="19">
+    <Cell ss:Index="1"><Data ss:Type="String">6000-01</Data></Cell>
+    <Cell ss:Index="6"><Data ss:Type="String">Beban Karyawan</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">75.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="20">
+    <Cell ss:Index="1"><Data ss:Type="String">6000-01-001</Data></Cell>
+    <Cell ss:Index="8"><Data ss:Type="String">Biaya Gaji</Data></Cell>
+    <Cell ss:Index="13"><Data ss:Type="String">75.000.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="21">
+    <Cell ss:Index="1"><Data ss:Type="String">9000-01</Data></Cell>
+    <Cell ss:Index="7"><Data ss:Type="String">Pendapatan Bunga Bank</Data></Cell>
+    <Cell ss:Index="19"><Data ss:Type="String">25.000,00</Data></Cell>
+   </Row>
+   <Row ss:Index="22">
+    <Cell ss:Index="1"><Data ss:Type="String">8000-01</Data></Cell>
+    <Cell ss:Index="7"><Data ss:Type="String">Pajak Final atas Pendapatan Bunga Bank</Data></Cell>
+    <Cell ss:Index="19"><Data ss:Type="String">5.000,00</Data></Cell>
+   </Row>
+  </Table>
+ </Worksheet>
+</Workbook>
+XML;
+
+        $upload = UploadedFile::fake()->createWithContent('PL ACCURATE CCOD NOV 2026.xls', $xml);
+
+        $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+            'mode' => 'ccod',
+            'period' => '2026-11',
+            'files' => [$upload],
+        ])->assertOk();
+
+        $records = collect($res->json('preview.records'));
+
+        // Parent summary rows (4000, 4000-01, 6000, 6000-01) must be excluded so sums don't double-count
+        $this->assertFalse($records->contains('account_code', '4000'));
+        $this->assertFalse($records->contains('account_code', '4000-01'));
+        $this->assertFalse($records->contains('account_code', '6000'));
+        $this->assertFalse($records->contains('account_code', '6000-01'));
+
+        $this->assertEqualsWithDelta(2700000000.50, $records->where('category', 'revenue')->sum('amount'), 0.01);
+        $this->assertEqualsWithDelta(2140000000.00, $records->where('category', 'cogs')->sum('amount'), 0.01);
+        $this->assertEqualsWithDelta(75000000.00, $records->where('category', 'opex')->sum('amount'), 0.01);
+        $this->assertEqualsWithDelta(25000.00, $records->where('category', 'other_income')->sum('amount'), 0.01);
+        $this->assertEqualsWithDelta(5000.00, $records->where('category', 'other_expense')->sum('amount'), 0.01);
+
+        $this->assertSame(
+            'Pendapatan atas Diskon CCOD Cola',
+            $records->firstWhere('account_code', '4000-02-03')['account_name'] ?? null
+        );
+        $this->assertEqualsWithDelta(
+            150000000.00,
+            $records->where('entity_code', 'CCOD_LSR')->where('account_code', '4000-01-01')->sum('amount'),
+            0.01
+        );
+
+        $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+            'business_unit_code' => 'ccod',
+            'filename_label' => 'PL ACCURATE CCOD NOV 2026.xls',
+            'mode' => 'ccod',
+            'records' => $res->json('preview.records'),
+        ])->assertOk();
+
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'ccod',
+            'entity_code' => 'CCOD_PATI',
+            'period' => '2026-11-01',
+            'category' => 'opex',
+            'account_code' => '6000-01-001',
+            'amount' => 75000000,
+        ]);
+        $this->assertDatabaseHas('global_financial_records', [
+            'business_unit_code' => 'ccod',
+            'entity_code' => 'CCOD_LSR',
+            'period' => '2026-11-01',
+            'account_code' => '5000',
+            'amount' => 120000000,
+        ]);
+    }
+
     public function test_database_sync_records_are_not_labeled_sementara_even_when_status_is_running(): void
     {
         GlobalBusinessUnit::firstOrCreate(

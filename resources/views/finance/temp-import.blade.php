@@ -567,8 +567,8 @@ const TEMP_MODE_HINTS = {
     },
     ccod: {
         multi: true,
-        headline: 'Pilih .zip MJSM Data Master All Depo, .zip/.csv/.xlsx CCOD, dan/atau HPP CCOD (.xls/.xlsx)',
-        hint: 'Gabung .zip Data Master dengan HPP CCOD (.xls) untuk omset + COGS sekaligus (anti-duplikat faktur), atau Template CCOD Sementara'
+        headline: 'Pilih PL ACCURATE CCOD (.xls) [P&L lengkap + OPEX], atau .zip Data Master & HPP CCOD',
+        hint: 'Jika sudah punya file PL ACCURATE CCOD (.xls), cukup upload file itu saja; kalau belum, gabung .zip Data Master + HPP CCOD (.xls)'
     },
     xtrans: {
         multi: true,
