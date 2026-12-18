@@ -1216,6 +1216,190 @@ XML;
         ]);
     }
 
+    public function test_abc_with_bank_claims_and_ccod_pnl_builds_combined_mjsm_balance_sheet(): void
+    {
+        // 1. Seed October official MJSM Balance Sheet baseline
+        foreach ([
+            ['category' => 'asset', 'account_code' => '1102', 'account_name' => 'Kas di Bank', 'amount' => 1000000000],
+            ['category' => 'asset', 'account_code' => '1103', 'account_name' => 'Piutang Outlet', 'amount' => 500000000],
+            ['category' => 'asset', 'account_code' => '1104', 'account_name' => 'Piutang Claim kpd HAI', 'amount' => 200000000],
+            ['category' => 'asset', 'account_code' => '1106', 'account_name' => 'Persediaan Barang Dagang Good', 'amount' => 800000000],
+            ['category' => 'asset', 'account_code' => '1109', 'account_name' => 'Pendapatan yang masih harus diterima', 'amount' => 300000000],
+            ['category' => 'liability', 'account_code' => '2101', 'account_name' => 'Hutang Dagang', 'amount' => 1200000000],
+            ['category' => 'liability', 'account_code' => '2102', 'account_name' => 'Hutang Pajak', 'amount' => 100000000],
+            ['category' => 'liability', 'account_code' => '2103', 'account_name' => 'Hutang Lancar Lainnya', 'amount' => 50000000],
+            ['category' => 'equity', 'account_code' => '3101', 'account_name' => 'Modal', 'amount' => 1450000000],
+            ['category' => 'equity', 'account_code' => '3202', 'account_name' => 'Laba tahun berjalan', 'amount' => 0],
+        ] as $seed) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => 'abc',
+                'entity_code' => 'MJSM',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'category' => $seed['category'],
+                'account_code' => $seed['account_code'],
+                'account_name' => $seed['account_name'],
+                'amount' => $seed['amount'],
+                'status' => 'final',
+                'source_type' => 'excel_upload',
+            ]);
+        }
+
+        // 2. Seed November CCOD P&L already committed in DB (Outlet Rev 100M, Disc Rev 20M, COGS 80M, OPEX 10M -> Net 30M)
+        foreach ([
+            ['category' => 'revenue', 'account_code' => '4000-01-01', 'account_name' => 'Penjualan Reguler', 'amount' => 100000000],
+            ['category' => 'revenue', 'account_code' => '4000-02-03', 'account_name' => 'Pendapatan atas Diskon CCOD Cola', 'amount' => 20000000],
+            ['category' => 'cogs', 'account_code' => '5000', 'account_name' => 'Distributor Buying Price', 'amount' => 80000000],
+            ['category' => 'opex', 'account_code' => '6000-01-001', 'account_name' => 'Biaya Gaji', 'amount' => 10000000],
+        ] as $ccodPnl) {
+            GlobalFinancialRecord::create([
+                'business_unit_code' => 'ccod',
+                'entity_code' => 'CCOD_SMG',
+                'period' => '2026-11-01',
+                'report_type' => 'pnl',
+                'category' => $ccodPnl['category'],
+                'account_code' => $ccodPnl['account_code'],
+                'account_name' => $ccodPnl['account_name'],
+                'amount' => $ccodPnl['amount'],
+                'status' => 'running',
+                'source_type' => 'excel_temp',
+            ]);
+        }
+
+        // 3. Build minimal PL NOVEMBER 2026.xlsx (ABC: Outlet Rev 200M, COGS 160M, OPEX 20M -> Net 20M)
+        $plBook = new Spreadsheet;
+        $p1 = $plBook->getActiveSheet();
+        $p1->setTitle('Page 1');
+        $p1->setCellValue('B4', 'Description');
+        $p1->setCellValue('J4', 'SEMARANG');
+        $p1->setCellValue('N4', 'PEKALONGAN');
+        $p1->setCellValue('R4', 'CIREBON');
+        $p1->setCellValue('E8', 'Penjualan Reguler');
+        $p1->setCellValue('J8', '200.000.000,00');
+        $p1->setCellValue('C22', 'Distributor Buying Price (COGS)');
+        $p1->setCellValue('J22', '160.000.000,00');
+        $p1->setCellValue('B24', 'Total Cost of Goods Sold');
+        $p1->setCellValue('F30', 'Biaya Gaji + Tunjangan Tetap');
+        $p1->setCellValue('J30', '20.000.000,00');
+        $p1->setCellValue('B35', 'Total Operating Expenses');
+        $plPath = sys_get_temp_dir().'/abc_pl_'.uniqid().'.xlsx';
+        (new Xlsx($plBook))->save($plPath);
+
+        // 4. Build Bank Book (Sheet 1: BCA standard -Deb +Kre; Sheet 2: Mandiri +Deb -Kre) + overlapping Bank 2 for account dedup
+        $bank1 = new Spreadsheet;
+        $bca = $bank1->getActiveSheet();
+        $bca->setTitle('BCA 238-8089089');
+        $bca->fromArray([
+            ['NO REK', '238-8089089'],
+            ['TGL', 'KETERANGAN', 'DEPO', 'DEBIT', 'KREDIT', 'SALDO', 'TGL PAYMENT KAS'],
+            [46326, 'SALDO AKHIR OKTOBER', null, 0, 0, 300000000, null], // 2026-10-31
+            [46330, 'SETORAN OUTLET SMG', 'SMG', 0, 280000000, 580000000, 'Lap.Kas 04/11/2026'], // sales_in = 280M
+            [46331, 'BAYAR HEINZ DO', 'HO', 210000000, 0, 370000000, 'BAYAR UTANG HEINZ'], // principal_paid = 210M
+            [46332, 'BAYAR PPN NOV', 'HO', 10000000, 0, 360000000, 'BAYAR PAJAK PPN'], // tax_paid = 10M
+        ]);
+
+        $mandiri = $bank1->createSheet();
+        $mandiri->setTitle('MANDIRI 1390027778889');
+        $mandiri->fromArray([
+            ['ACCOUNT', '1390027778889 MJSM'],
+            ['Tanggal', 'Rincian Transaksi', 'Depo', 'Debet', 'Kredit', 'Saldo', 'TANGGAL INPT LAP KAS'],
+            [46326, 'SALDO AKHIR OKTOBER', null, 0, 0, 100000000, null],
+            [46331, 'INWARD RTGS KLAIM ABC', 'KLAIM ABC', 50000000, 0, 150000000, 'KLAIM ABC'], // claim_abc_in = 50M (+D)
+            [46332, 'GANTI GAJI', 'HO', 0, 25000000, 125000000, 'GANTI GAJI NOV'], // opex_ho_paid = 25M (-E)
+        ]);
+        $bank1Path = sys_get_temp_dir().'/bank1_'.uniqid().'.xlsx';
+        (new Xlsx($bank1))->save($bank1Path);
+
+        // Duplicate BCA 238-8089089 in another workbook must NOT double-count!
+        $bank2 = new Spreadsheet;
+        $dup = $bank2->getActiveSheet();
+        $dup->setTitle('BCA 238-8089089');
+        $dup->fromArray([
+            ['NO REK', '238-8089089'],
+            ['TGL', 'KETERANGAN', 'DEPO', 'DEBIT', 'KREDIT', 'SALDO', 'TGL PAYMENT KAS'],
+            [46326, 'SALDO AKHIR OKTOBER', null, 0, 0, 300000000, null],
+            [46330, 'SETORAN OUTLET SMG', 'SMG', 0, 280000000, 580000000, 'Lap.Kas 04/11/2026'],
+        ]);
+        $bank2Path = sys_get_temp_dir().'/bank2_'.uniqid().'.xlsx';
+        (new Xlsx($bank2))->save($bank2Path);
+
+        // 5. Build Rekap Klaim CCOD (15M paid in Nov -> CN offset on 1109 & 2101)
+        $claimBook = new Spreadsheet;
+        $claimSheet = $claimBook->getActiveSheet();
+        $claimSheet->setTitle('KLAIM ALL DEPO');
+        $claimSheet->fromArray([
+            ['NO', 'TGL KIRIM', 'NO KWITANSI', 'KWITANSI DATE', 'DESCRIPTION', 'DOME', 'NOMINAL KWITANSI', 'PAYMENT DATE'],
+            [1, 46330, '001/CCOD/XI/2026', 46330, 'Klaim Nov', 'PATI', 15000000, 46335], // paid Nov
+        ]);
+        $claimPath = sys_get_temp_dir().'/claim_'.uniqid().'.xlsx';
+        (new Xlsx($claimBook))->save($claimPath);
+
+        // 6. Build Data Master ASN Purchase CSV (ABC 250M DPP -> +27.5M PPN = 277.5M gross)
+        $asnCsv = "advance_shipping_notice_number,type,company_code,principal_code,source_site_code,retailer_code,delivery_order_number,transfer_order_number,date,delivery_date,invoice_number,credit,remarks,receive_date,principal_goods_receive_note_number,principal_return_note_number,line_count,net_value\n"
+            ."80001,PRINCIPAL,MJSM-SMRG,heinz,,,80001,,2026-11-20,2026-11-21,,,REG,2026-11-21,GRN01,RN01,1,250000000\n";
+        $asnPath = sys_get_temp_dir().'/asn_'.uniqid().'.csv';
+        file_put_contents($asnPath, $asnCsv);
+
+        try {
+            $res = $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.preview'), [
+                'mode' => 'abc',
+                'period' => '2026-11',
+                'files' => [
+                    UploadedFile::fake()->createWithContent('PL NOVEMBER 2026.xlsx', (string) file_get_contents($plPath)),
+                    UploadedFile::fake()->createWithContent('ALL BANK MJSM (ABC).xlsx', (string) file_get_contents($bank1Path)),
+                    UploadedFile::fake()->createWithContent('BANK BCA DUPLIKAT.xlsx', (string) file_get_contents($bank2Path)),
+                    UploadedFile::fake()->createWithContent('REKAP KLAIM COCA COLA.xlsx', (string) file_get_contents($claimPath)),
+                    UploadedFile::fake()->createWithContent('advance_shipping_notices.csv', $asnCsv),
+                ],
+            ])->assertOk();
+
+            $records = collect($res->json('preview.records'));
+            $bs = $records->where('report_type', 'balance_sheet')->keyBy('account_code');
+
+            // Bank delta: BCA (+60M) + Mandiri (+25M) = +85M (no duplicate from bank2) -> 1,000M + 85M = 1,085M
+            $this->assertEqualsWithDelta(1085000000.0, (float) $bs['1102']['amount'], 0.01);
+            // AR Outlet: 500M + ((200M + 100M)*1.11 - 280M) = 553M
+            $this->assertEqualsWithDelta(553000000.0, (float) $bs['1103']['amount'], 0.01);
+            // Claim HAI: 200M - 50M = 150M
+            $this->assertEqualsWithDelta(150000000.0, (float) $bs['1104']['amount'], 0.01);
+            // Inventory Good: 800M + (250M - (160M + 80M)) = 810M
+            $this->assertEqualsWithDelta(810000000.0, (float) $bs['1106']['amount'], 0.01);
+            // Accrued Disc Revenue: 300M + 20M (CCOD disc) - 15M (rekap claim) = 305M
+            $this->assertEqualsWithDelta(305000000.0, (float) $bs['1109']['amount'], 0.01);
+            // AP Hutang Dagang: 1,200M + 277.5M (ASN*1.11) - 210M (Bank) - 15M (CCOD CN claim) = 1,252.5M
+            $this->assertEqualsWithDelta(1252500000.0, (float) $bs['2101']['amount'], 0.01);
+            // Tax: 100M + 33M (PPN out) - 27.5M (PPN in) - 10M (Bank) = 95.5M
+            $this->assertEqualsWithDelta(95500000.0, (float) $bs['2102']['amount'], 0.01);
+            // Other Liab: 50M - 25M = 25M
+            $this->assertEqualsWithDelta(25000000.0, (float) $bs['2103']['amount'], 0.01);
+            // Combined Current Year Profit: ABC 20M + CCOD 30M = 50M
+            $this->assertEqualsWithDelta(50000000.0, (float) $bs['3202']['amount'], 0.01);
+
+            $this->actingAs($this->superAdmin)->postJson(route('finance.temp-import.commit'), [
+                'business_unit_code' => 'abc',
+                'filename_label' => 'PL NOVEMBER + BANK + ZIP MJSM',
+                'mode' => 'abc',
+                'records' => $res->json('preview.records'),
+            ])->assertOk();
+
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'MJSM',
+                'period' => '2026-11-01',
+                'report_type' => 'balance_sheet',
+                'account_code' => '3202',
+                'amount' => 50000000,
+                'status' => 'running',
+            ]);
+        } finally {
+            @unlink($plPath);
+            @unlink($bank1Path);
+            @unlink($bank2Path);
+            @unlink($claimPath);
+            @unlink($asnPath);
+        }
+    }
+
     public function test_database_sync_records_are_not_labeled_sementara_even_when_status_is_running(): void
     {
         GlobalBusinessUnit::firstOrCreate(
