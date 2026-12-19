@@ -144,7 +144,7 @@
                     <div class="w-8 h-8 rounded-xl bg-[#ca8a04]/10 text-[#713f12] flex items-center justify-center border border-[#fde047]">
                         <i data-lucide="landmark" class="w-4 h-4 text-[#ca8a04]"></i>
                     </div>
-                    <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Laba Bersih (Net)</span>
+                    <span class="text-xs font-bold uppercase tracking-wider text-slate-500">Laba/Rugi Bersih (Net)</span>
                 </div>
                 <a href="{{ route('finance.pnl', ['period' => $selectedPeriod]) }}" class="text-slate-400 hover:text-[#ca8a04] p-1 rounded-lg hover:bg-[#fef9c3] transition-colors">
                     <i data-lucide="arrow-up-right" class="w-4 h-4"></i>
@@ -152,7 +152,7 @@
             </div>
 
             <div class="mt-4 flex items-baseline justify-between flex-wrap gap-2">
-                <div class="text-xl sm:text-2xl font-black {{ $isNetPositive ? 'text-[#15803d]' : 'text-slate-700' }} tracking-tight font-mono">
+                <div class="text-xl sm:text-2xl font-black {{ $isNetPositive ? 'text-[#15803d]' : 'text-rose-600' }} tracking-tight font-mono">
                     Rp {{ number_format($net, 0, ',', '.') }}
                 </div>
                 <div class="flex items-center gap-1.5">
@@ -161,7 +161,7 @@
                     </span>
                 </div>
             </div>
-            <p class="text-[11px] text-slate-400 mt-1">Laba bersih konsolidasi grup</p>
+            <p class="text-[11px] text-slate-400 mt-1">Laba/rugi bersih konsolidasi grup</p>
         </div>
 
     </div>
@@ -179,7 +179,7 @@
                             <span>Tren Performa Finansial Holding</span>
                         </h2>
                         <p class="text-slate-500 text-xs mt-0.5">
-                            Pergerakan omzet, beban pokok (HPP), dan laba bersih antar periode
+                            Pergerakan omzet, beban pokok (HPP), dan laba/rugi bersih antar periode
                         </p>
                     </div>
 
@@ -224,7 +224,7 @@
                     </span>
                     <span class="inline-flex items-center gap-1.5 text-[#14532d] bg-[#edf5ee] px-2.5 py-0.5 rounded-md border border-[#c2e7cb]">
                         <span class="w-2.5 h-2.5 rounded-full bg-[#15803d]"></span>
-                        Laba Bersih
+                        Laba/Rugi Bersih
                     </span>
                 </div>
 
@@ -235,8 +235,8 @@
                         <span class="font-bold text-slate-900 font-mono text-xs sm:text-sm">Rp {{ number_format($summary['kpis']['revenue'] ?? 0, 0, ',', '.') }}</span>
                     </div>
                     <div>
-                        <span class="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">Laba Bersih Konsolidasi</span>
-                        <span class="font-bold {{ ($summary['kpis']['net_profit'] ?? 0) >= 0 ? 'text-[#15803d]' : 'text-slate-700' }} font-mono text-xs sm:text-sm">
+                        <span class="text-[10px] text-slate-400 font-bold block uppercase tracking-wider">Laba/Rugi Bersih Konsolidasi</span>
+                        <span class="font-bold {{ ($summary['kpis']['net_profit'] ?? 0) >= 0 ? 'text-[#15803d]' : 'text-rose-600' }} font-mono text-xs sm:text-sm">
                             Rp {{ number_format($summary['kpis']['net_profit'] ?? 0, 0, ',', '.') }}
                         </span>
                     </div>
@@ -408,7 +408,7 @@
                         <th class="p-4 text-right">HPP (COGS)</th>
                         <th class="p-4 text-right">Laba Kotor</th>
                         <th class="p-4 text-right">Beban OPEX</th>
-                        <th class="p-4 text-right">Laba Bersih</th>
+                        <th class="p-4 text-right">Laba/Rugi Bersih</th>
                         <th class="p-4 text-center pr-6">Net Margin</th>
                     </tr>
                 </thead>
@@ -587,7 +587,7 @@
                 pointBorderWidth: 2,
             },
             {
-                label: 'Laba Bersih',
+                label: 'Laba/Rugi Bersih',
                 data: profitData,
                 borderColor: '#15803d',
                 backgroundColor: '#15803d',
@@ -632,7 +632,7 @@
                 categoryPercentage: 0.8,
             },
             {
-                label: 'Laba Bersih',
+                label: 'Laba/Rugi Bersih',
                 data: profitData,
                 backgroundColor: profitGrad,
                 borderColor: '#15803d',
@@ -674,7 +674,7 @@
                                 const idx = context.dataIndex;
                                 const omzet = revData[idx] || 0;
                                 let suffix = '';
-                                if (context.dataset.label === 'Laba Bersih' && omzet > 0) {
+                                if (context.dataset.label === 'Laba/Rugi Bersih' && omzet > 0) {
                                     const margin = ((val / omzet) * 100).toFixed(1);
                                     suffix = ' (' + margin + '% net margin)';
                                 }

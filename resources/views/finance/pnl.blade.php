@@ -154,7 +154,7 @@
                     <span>Pendapatan, HPP &amp; Biaya Operasional</span>
                 </h2>
                 <p class="text-slate-500 text-xs mt-0.5">
-                    Tren performa pendapatan, HPP, beban operasional, dan laba bersih antar periode
+                    Tren performa pendapatan, HPP, beban operasional, dan laba/rugi bersih antar periode
                 </p>
             </div>
 
@@ -199,7 +199,7 @@
             </span>
             <span class="inline-flex items-center gap-1.5 text-[#14532d] bg-[#edf5ee] px-2.5 py-0.5 rounded-md border border-[#c2e7cb]">
                 <span class="w-2.5 h-2.5 rounded-full bg-[#15803d]"></span>
-                Laba Bersih
+                Laba/Rugi Bersih
             </span>
         </div>
 
@@ -260,7 +260,7 @@
                         <span class="font-medium text-slate-700">Rp {{ number_format($buItem['opex'], 0, ',', '.') }}</span>
                     </div>
                     <div class="flex items-center justify-between pt-1 border-t border-dashed border-slate-200">
-                        <span class="text-[11px] font-sans font-bold text-slate-800">Laba Bersih:</span>
+                        <span class="text-[11px] font-sans font-bold text-slate-800">Laba/Rugi Bersih:</span>
                         <span class="font-black {{ $buItem['net_profit'] >= 0 ? 'text-[#16a34a]' : 'text-rose-600' }}">
                             Rp {{ number_format($buItem['net_profit'], 0, ',', '.') }}
                         </span>
@@ -281,7 +281,7 @@
                     <i data-lucide="building" class="w-4 h-4 text-[#ca8a04]"></i>
                     Perbandingan Kinerja Antar Cabang / Departemen (Periode {{ $pnl['period_label'] }})
                 </h3>
-                <p class="text-xs text-slate-400">Ringkasan performa pendapatan, HPP, beban operasional, dan laba bersih tiap unit</p>
+                <p class="text-xs text-slate-400">Ringkasan performa pendapatan, HPP, beban operasional, dan laba/rugi bersih tiap unit</p>
             </div>
             <div class="text-xs font-bold text-slate-500">
                 Total: <span class="text-slate-900 font-mono">{{ count($pnl['by_entity']) }} Cabang/Entitas</span>
@@ -298,7 +298,7 @@
                         <th class="p-3.5 text-right">Laba Kotor</th>
                         <th class="p-3.5 text-center">GP Margin</th>
                         <th class="p-3.5 text-right">Beban Opex</th>
-                        <th class="p-3.5 text-right">Laba Bersih</th>
+                        <th class="p-3.5 text-right">Laba/Rugi Bersih</th>
                         <th class="p-3.5 text-center">Net Margin</th>
                         <th class="p-3.5 text-center pr-6">Aksi</th>
                     </tr>
@@ -580,7 +580,7 @@
                     @endphp
                     <tr class="bg-[#fef9c3]/40 text-slate-900 font-black text-sm border-t-2 border-b-2 border-[#fde047] shadow-xs">
                         <td class="p-4 pl-6 font-mono text-xs text-[#ca8a04]">NET</td>
-                        <td class="p-4 uppercase tracking-wider text-slate-900">LABA BERSIH HOLDING (NET PROFIT)</td>
+                        <td class="p-4 uppercase tracking-wider text-slate-900">LABA/RUGI BERSIH HOLDING (NET PROFIT/LOSS)</td>
                         <td class="p-4 text-right font-black font-mono tracking-tight {{ $netCur >= 0 ? 'text-emerald-700' : 'text-rose-600' }}">
                             Rp {{ number_format($netCur, 0, ',', '.') }}
                         </td>
@@ -702,7 +702,7 @@
                 pointBorderWidth: 2,
             },
             {
-                label: 'Laba Bersih',
+                label: 'Laba/Rugi Bersih',
                 data: pnlProfitData,
                 borderColor: '#15803d',
                 backgroundColor: '#15803d',
@@ -747,7 +747,7 @@
                 categoryPercentage: 0.8,
             },
             {
-                label: 'Laba Bersih',
+                label: 'Laba/Rugi Bersih',
                 data: pnlProfitData,
                 backgroundColor: profitGrad,
                 borderColor: '#15803d',
@@ -789,7 +789,7 @@
                                 const idx = context.dataIndex;
                                 const omzet = pnlRevData[idx] || 0;
                                 let suffix = '';
-                                if (context.dataset.label === 'Laba Bersih' && omzet > 0) {
+                                if (context.dataset.label === 'Laba/Rugi Bersih' && omzet > 0) {
                                     const margin = ((val / omzet) * 100).toFixed(1);
                                     suffix = ' (' + margin + '% margin)';
                                 }

@@ -1021,8 +1021,8 @@ function renderTempPreview(preview) {
             <div class="text-sm font-black font-mono text-slate-900 mt-1">${formatRp(s.opex)}</div>
         </div>
         <div class="p-3.5 rounded-xl bg-[#fef9c3]/60 border border-[#fde047]">
-            <span class="text-[10px] font-bold uppercase text-[#713f12]">Estimasi Laba Bersih</span>
-            <div class="text-sm font-black font-mono text-[#713f12] mt-1">${formatRp(s.net_profit)}</div>
+            <span class="text-[10px] font-bold uppercase text-[#713f12]">Estimasi Laba/Rugi Bersih</span>
+            <div class="text-sm font-black font-mono ${Number(s.net_profit || 0) >= 0 ? 'text-[#713f12]' : 'text-rose-600'} mt-1">${formatRp(s.net_profit)}</div>
         </div>
         ${hasBsSummary ? `
         <div class="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
