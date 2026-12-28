@@ -277,6 +277,19 @@ class ExcelIngestionService
             ];
         }
 
+        // 2a. Deteksi P&L + Neraca Konsolidasi CV Mekar Jaya Perkasa (Sheet PL + BS)
+        if (
+            str_contains($upperHeader, 'MEKAR JAYA PERKASA')
+            && in_array('PL', $upperSheets, true)
+            && in_array('BS', $upperSheets, true)
+        ) {
+            return [
+                'type' => 'fmcg_mjp_pl_bs',
+                'label' => 'Unilever / MJP (PL & BS Konsolidasi CV MJP)',
+                'sheets' => $sheetNames,
+            ];
+        }
+
         // 2b. Deteksi Neraca FMCG (CV Mekar Jaya Perkasa - Balance Sheet)
         if (
             str_contains($upperHeader, 'MEKAR JAYA PERKASA') &&
@@ -400,7 +413,7 @@ class ExcelIngestionService
         }
 
         if ($selectedType === 'ferdinand_satu_pintu') {
-            $ferdinandAllowed = ['unified_multi_unit', 'universal_template', 'fmcg', 'fmcg_bs', 'aqua', 'mjs_summary', 'xtrans', 'mjsm_ccod', 'ccod'];
+            $ferdinandAllowed = ['unified_multi_unit', 'universal_template', 'fmcg', 'fmcg_bs', 'fmcg_mjp_pl_bs', 'aqua', 'mjs_summary', 'xtrans', 'mjsm_ccod', 'ccod'];
             if (in_array($detected['type'], $ferdinandAllowed, true)) {
                 return;
             }
@@ -424,6 +437,10 @@ class ExcelIngestionService
 
         // Jika terdeteksi jelas sebagai unit bisnis yang berbeda atau rekap pusat
         if ($detected['type'] !== 'unknown' && $detected['type'] !== $selectedType) {
+            if ($selectedType === 'fmcg' && in_array($detected['type'], ['fmcg_bs', 'fmcg_mjp_pl_bs'], true)) {
+                return;
+            }
+
             if ($detected['type'] === 'aqua' && $selectedType === 'fmcg') {
                 throw new \InvalidArgumentException(
                     "Validasi Format Gagal: File ini terdeteksi sebagai {$detected['label']}. ".
@@ -443,7 +460,7 @@ class ExcelIngestionService
         $fmcgDepoKnown = ['BMG', 'PWT', 'PML GT', 'PML MT', 'WLR', 'RDK', 'PWJ', 'KBM', 'PKL'];
         $hasDepoSheets = count(array_intersect($upperSheets, $fmcgDepoKnown)) > 0;
 
-        if ($selectedType === 'fmcg' && ! $hasDepoSheets && $detected['type'] !== 'fmcg_bs') {
+        if ($selectedType === 'fmcg' && ! $hasDepoSheets && ! in_array($detected['type'], ['fmcg_bs', 'fmcg_mjp_pl_bs'], true)) {
             throw new \InvalidArgumentException(
                 'Validasi Format Gagal: File ini tidak memiliki lembar kerja cabang 9 Depo FMCG (BMG, PWT, PML GT, PML MT, WLR, RDK, PWJ, KBM, PKL) maupun format Neraca Resmi CV Mekar Jaya Perkasa. '.
                 'Pastikan Anda mengunggah file laporan resmi per-depo FMCG atau menggunakan Template Universal Holding.'
@@ -496,7 +513,7 @@ class ExcelIngestionService
             default => $unit ? $unit->name : strtoupper($targetType),
         };
 
-        $ferdinandAllowedTypes = ['unified_multi_unit', 'universal_template', 'fmcg', 'fmcg_bs', 'aqua', 'mjs_summary', 'xtrans', 'mjsm_ccod', 'ccod'];
+        $ferdinandAllowedTypes = ['unified_multi_unit', 'universal_template', 'fmcg', 'fmcg_bs', 'fmcg_mjp_pl_bs', 'aqua', 'mjs_summary', 'xtrans', 'mjsm_ccod', 'ccod'];
 
         // Kesesuaian tipe usaha
         $isTypeMatch = ($targetType === 'auto'
@@ -505,6 +522,7 @@ class ExcelIngestionService
                 $detectedType === 'unified_multi_unit'
                 || $detectedType === 'universal_template'
                 || $detectedType === $targetType
+                || ($targetType === 'fmcg' && in_array($detectedType, ['fmcg_bs', 'fmcg_mjp_pl_bs'], true))
                 || ($detectedType === 'mjsm_ccod' && in_array($targetType, ['abc', 'ccod'], true))
                 || (in_array($detectedType, ['mohala_pnl', 'mohala_bs'], true) && $targetType === 'mohala')
                 || (in_array($detectedType, ['sangria_pnl', 'sangria_bs'], true) && $targetType === 'sangria')
@@ -663,8 +681,31 @@ class ExcelIngestionService
                 ];
             }
 
+            // Kasus 0b: Format PL & BS Konsolidasi CV Mekar Jaya Perkasa (Sheet PL + BS)
+            if ($type === 'fmcg_mjp_pl_bs') {
+                $parsed = $this->parseMjpConsolidatedPlBsSpreadsheet($spreadsheet, null);
+                $targetPeriod = $parsed['period'];
+                $periods = $targetPeriod ? [$targetPeriod] : [];
+                $latestPeriod = $targetPeriod;
+                $estimatedRecords = count($parsed['records']);
+
+                foreach ($parsed['records'] as $rec) {
+                    if (($rec['report_type'] ?? '') === 'pnl' && ($rec['category'] ?? '') === 'revenue') {
+                        $totalRevenueLatest += (float) $rec['amount'];
+                    }
+                    if (count($sampleRows) < 5) {
+                        $sampleRows[] = [
+                            'category' => strtoupper((string) $rec['category']),
+                            'code' => $rec['account_code'] ?: '-',
+                            'name' => $rec['account_name'],
+                            'amount' => (float) $rec['amount'],
+                            'formatted_amount' => 'Rp '.number_format((float) $rec['amount'], 0, ',', '.'),
+                        ];
+                    }
+                }
+            }
             // Kasus 1: Laporan Resmi MJS (PL & BS) atau Ekspedisi MJX (PL & BS Det.)
-            if (in_array('PL', $upperSheets)) {
+            elseif (in_array('PL', $upperSheets)) {
                 $plSheet = $spreadsheet->getSheetByName('PL');
                 $rows = $plSheet ? $plSheet->toArray(null, true, false, true) : [];
                 $headerRow = $rows[5] ?? [];
@@ -5122,6 +5163,427 @@ class ExcelIngestionService
                 $unitCode => [
                     'records_inserted' => count($records),
                     'periods' => $periods,
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * Parsing file P&L & Neraca konsolidasi CV Mekar Jaya Perkasa (sheet PL multi-bulan + sheet BS periode aktif).
+     *
+     * @return array{
+     *   period: ?string,
+     *   has_pnl: bool,
+     *   has_bs: bool,
+     *   records: array<int, array<string, mixed>>
+     * }
+     */
+    public function parseMjpConsolidatedPlBsSpreadsheet(Spreadsheet $spreadsheet, ?string $filename = null): array
+    {
+        $wsPl = null;
+        $wsBs = null;
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $title = strtoupper(trim($sheet->getTitle()));
+            if ($title === 'PL') {
+                $wsPl = $sheet;
+            } elseif ($title === 'BS') {
+                $wsBs = $sheet;
+            }
+        }
+
+        $targetPeriod = null;
+        if ($wsBs) {
+            for ($r = 1; $r <= 5; $r++) {
+                $cellText = trim((string) $this->getSafeCalculatedValue($wsBs->getCell("A{$r}")));
+                if ($cellText === '') {
+                    continue;
+                }
+                $extracted = $this->extractPeriodFromSheetOrHeader($cellText);
+                if ($extracted) {
+                    $targetPeriod = $extracted;
+                    break;
+                }
+                if (stripos($cellText, 'Untuk Periode yang Berakhir') !== false) {
+                    try {
+                        $rawDate = trim(str_ireplace('Untuk Periode yang Berakhir', '', $cellText));
+                        $targetPeriod = Carbon::parse($rawDate)->startOfMonth()->toDateString();
+                        break;
+                    } catch (\Throwable) {
+                        // Lanjut cek baris berikutnya
+                    }
+                }
+            }
+        }
+
+        $plHeaderRow = 5;
+        $plDateCols = [];
+        if ($wsPl) {
+            for ($r = 1; $r <= 8; $r++) {
+                $colA = strtoupper(trim((string) $this->getSafeCalculatedValue($wsPl->getCell("A{$r}"))));
+                $colB = strtoupper(trim((string) $this->getSafeCalculatedValue($wsPl->getCell("B{$r}"))));
+                if (str_contains($colA, 'ACCOUNT') || str_contains($colB, 'ACCOUNT NAME')) {
+                    $plHeaderRow = $r;
+                    break;
+                }
+            }
+
+            $maxColIdx = Coordinate::columnIndexFromString($wsPl->getHighestDataColumn());
+            for ($c = 3; $c <= $maxColIdx; $c++) {
+                $rawHdr = $this->getSafeCalculatedValue($wsPl->getCell([$c, $plHeaderRow]));
+                if ($rawHdr === null || $rawHdr === '') {
+                    continue;
+                }
+
+                $hdrStr = trim((string) $rawHdr);
+                if (stripos($hdrStr, 'TOTAL') !== false || stripos($hdrStr, 'YEAR') !== false) {
+                    continue;
+                }
+
+                $colPeriod = null;
+                if (is_numeric($rawHdr) && (float) $rawHdr > 40000 && (float) $rawHdr < 60000) {
+                    $colPeriod = ExcelDate::excelToDateTimeObject((float) $rawHdr)->format('Y-m-01');
+                } elseif (preg_match('/^\d{4}-\d{2}-\d{2}$/', $hdrStr)) {
+                    $colPeriod = substr($hdrStr, 0, 7).'-01';
+                } else {
+                    $colPeriod = $this->extractPeriodFromSheetOrHeader($hdrStr) ?? $this->parseKandangPeriod($hdrStr);
+                }
+
+                if ($colPeriod) {
+                    $plDateCols[$colPeriod] = $c;
+                }
+            }
+
+            if ($targetPeriod === null && ! empty($plDateCols)) {
+                $periodKeys = array_keys($plDateCols);
+                sort($periodKeys);
+                $targetPeriod = end($periodKeys);
+            }
+        }
+
+        if ($targetPeriod === null) {
+            throw new \InvalidArgumentException('Periode laporan tidak terdeteksi pada sheet PL maupun BS CV Mekar Jaya Perkasa.');
+        }
+
+        $now = now();
+        $records = [];
+        $hasPnl = false;
+        $hasBs = false;
+        $sourceNote = $filename ?: 'PL & BS Konsolidasi CV MJP';
+
+        // 1. Parse PL untuk targetPeriod
+        if ($wsPl && isset($plDateCols[$targetPeriod])) {
+            $targetCol = $plDateCols[$targetPeriod];
+            $maxRowPl = $wsPl->getHighestDataRow();
+            $currentSection = null;
+
+            for ($r = $plHeaderRow + 1; $r <= $maxRowPl; $r++) {
+                $accCode = trim((string) $this->getSafeCalculatedValue($wsPl->getCell("A{$r}")));
+                $accName = trim((string) $this->getSafeCalculatedValue($wsPl->getCell("B{$r}")));
+
+                if ($accName === '') {
+                    continue;
+                }
+
+                $upperName = strtoupper($accName);
+                if ($accCode === '') {
+                    if ($upperName === 'REVENUE') {
+                        $currentSection = 'revenue';
+                    } elseif (str_contains($upperName, 'COST OF GOOD') || $upperName === 'COGS') {
+                        $currentSection = 'cogs';
+                    } elseif (str_contains($upperName, 'OPERATIONAL COST') || str_contains($upperName, 'OPERATING COST') || $upperName === 'OPEX') {
+                        $currentSection = 'opex';
+                    } elseif ($upperName === 'OTHER INCOME') {
+                        $currentSection = 'other_income';
+                    } elseif (str_contains($upperName, 'OTHER EXPENSE')) {
+                        $currentSection = 'other_expense';
+                    }
+
+                    continue;
+                }
+
+                if (preg_match('/^(total|subtotal|gross profit|net income|net profit|income from operation)\b/i', $accName)) {
+                    continue;
+                }
+
+                $rawVal = $this->getSafeCalculatedValue($wsPl->getCell([$targetCol, $r]));
+                if (! is_numeric($rawVal)) {
+                    continue;
+                }
+
+                $amount = round((float) $rawVal, 2);
+                if (abs($amount) < 0.01) {
+                    continue;
+                }
+
+                $category = $currentSection;
+                if ($category === null) {
+                    $category = match (true) {
+                        str_starts_with($accCode, '4') => 'revenue',
+                        str_starts_with($accCode, '5') => 'cogs',
+                        str_starts_with($accCode, '8') => 'other_expense',
+                        str_starts_with($accCode, '9') => 'other_income',
+                        default => 'opex',
+                    };
+                }
+
+                $hasPnl = true;
+                $records[] = [
+                    'business_unit_code' => 'fmcg',
+                    'entity_code' => 'MJP',
+                    'period' => $targetPeriod,
+                    'report_type' => 'pnl',
+                    'category' => $category,
+                    'sub_category' => null,
+                    'account_code' => $accCode,
+                    'account_name' => $accName,
+                    'amount' => $amount,
+                    'status' => 'final',
+                    'source_type' => 'excel_upload',
+                    'notes' => $sourceNote,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+        }
+
+        // 2. Parse BS untuk targetPeriod
+        if ($wsBs) {
+            $assets = [];
+            $liabs = [];
+            $equities = [];
+            $inEquity = false;
+            $maxRowBs = $wsBs->getHighestDataRow();
+
+            for ($r = 6; $r <= $maxRowBs; $r++) {
+                $codeLeft = trim((string) $this->getSafeCalculatedValue($wsBs->getCell("A{$r}")));
+                $nameLeft = trim((string) $this->getSafeCalculatedValue($wsBs->getCell("B{$r}")));
+                $rawLeft = $this->getSafeCalculatedValue($wsBs->getCell("D{$r}"));
+
+                if ($nameLeft !== '' && strtoupper($nameLeft) !== 'AKTIVA' && is_numeric($rawLeft)) {
+                    $subCat = match (true) {
+                        str_starts_with($codeLeft, 'A.') => 'cash',
+                        str_starts_with($codeLeft, 'B.') => 'accounts_receivable',
+                        str_starts_with($codeLeft, 'C.') => 'inventory',
+                        str_contains(strtoupper($nameLeft), 'TETAP') => 'fixed_assets',
+                        default => 'other_current_assets',
+                    };
+
+                    $assets[] = [
+                        'code' => $codeLeft ?: '1000',
+                        'name' => $nameLeft,
+                        'amount' => round((float) $rawLeft, 2),
+                        'sub_category' => $subCat,
+                    ];
+                }
+
+                $codeRight = trim((string) $this->getSafeCalculatedValue($wsBs->getCell("F{$r}")));
+                $nameRight = trim((string) $this->getSafeCalculatedValue($wsBs->getCell("G{$r}")));
+                $rawRight = $this->getSafeCalculatedValue($wsBs->getCell("I{$r}"));
+                $uRight = strtoupper($nameRight);
+
+                if ($nameRight !== '' && $uRight !== 'PASSIVA' && $uRight !== 'PASIVA') {
+                    if ($uRight === 'EQUITIES' || strtoupper($codeRight) === 'I') {
+                        $inEquity = true;
+                        if (! is_numeric($rawRight) || abs((float) $rawRight) < 0.01) {
+                            continue;
+                        }
+                    }
+
+                    if (! is_numeric($rawRight)) {
+                        continue;
+                    }
+
+                    $amtRight = round((float) $rawRight, 2);
+                    $isEquityRow = $inEquity
+                        || str_contains($uRight, 'INCOME')
+                        || str_contains($uRight, 'PRIVE')
+                        || str_contains($uRight, 'RETAINED')
+                        || str_contains($uRight, 'EARNING')
+                        || str_contains($uRight, 'MODAL')
+                        || str_contains($uRight, 'LABA');
+
+                    if ($isEquityRow) {
+                        $subCat = match (true) {
+                            str_contains($uRight, 'INCOME') => 'current_year_earnings',
+                            str_contains($uRight, 'PRIVE') => 'drawings',
+                            default => 'retained_earnings',
+                        };
+
+                        $equities[] = [
+                            'code' => $codeRight ?: null,
+                            'name' => $nameRight,
+                            'amount' => $amtRight,
+                            'sub_category' => $subCat,
+                        ];
+                    } else {
+                        $subCat = match (true) {
+                            $codeRight === 'E' || str_contains($uRight, 'DAGANG') => 'accounts_payable',
+                            $codeRight === 'F' || str_contains($uRight, 'PAJAK') => 'taxes_payable',
+                            $codeRight === 'H' || str_contains($uRight, 'PANJANG') => 'long_term_debt',
+                            default => 'other_current_liabilities',
+                        };
+
+                        $liabs[] = [
+                            'code' => $codeRight ?: '2000',
+                            'name' => $nameRight,
+                            'amount' => $amtRight,
+                            'sub_category' => $subCat,
+                        ];
+                    }
+                }
+            }
+
+            if (! empty($assets) || ! empty($liabs) || ! empty($equities)) {
+                $hasBs = true;
+                $sumA = array_sum(array_column($assets, 'amount'));
+                $sumL = array_sum(array_column($liabs, 'amount'));
+                $sumE = array_sum(array_column($equities, 'amount'));
+                $diff = round($sumA - ($sumL + $sumE), 2);
+
+                foreach ($assets as $item) {
+                    $records[] = [
+                        'business_unit_code' => 'fmcg',
+                        'entity_code' => 'MJP',
+                        'period' => $targetPeriod,
+                        'report_type' => 'balance_sheet',
+                        'category' => 'asset',
+                        'sub_category' => $item['sub_category'],
+                        'account_code' => $item['code'],
+                        'account_name' => $item['name'],
+                        'amount' => $item['amount'],
+                        'status' => 'final',
+                        'source_type' => 'excel_upload',
+                        'notes' => $sourceNote,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
+                }
+
+                foreach ($liabs as $item) {
+                    $records[] = [
+                        'business_unit_code' => 'fmcg',
+                        'entity_code' => 'MJP',
+                        'period' => $targetPeriod,
+                        'report_type' => 'balance_sheet',
+                        'category' => 'liability',
+                        'sub_category' => $item['sub_category'],
+                        'account_code' => $item['code'],
+                        'account_name' => $item['name'],
+                        'amount' => $item['amount'],
+                        'status' => 'final',
+                        'source_type' => 'excel_upload',
+                        'notes' => $sourceNote,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
+                }
+
+                foreach ($equities as $item) {
+                    $amt = $item['amount'];
+                    if ($item['sub_category'] === 'retained_earnings' && abs($diff) > 0.001) {
+                        $amt = round($amt + $diff, 2);
+                    }
+
+                    $records[] = [
+                        'business_unit_code' => 'fmcg',
+                        'entity_code' => 'MJP',
+                        'period' => $targetPeriod,
+                        'report_type' => 'balance_sheet',
+                        'category' => 'equity',
+                        'sub_category' => $item['sub_category'],
+                        'account_code' => $item['code'],
+                        'account_name' => $item['name'],
+                        'amount' => $amt,
+                        'status' => 'final',
+                        'source_type' => 'excel_upload',
+                        'notes' => $sourceNote,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
+                }
+            }
+        }
+
+        return [
+            'period' => $targetPeriod,
+            'has_pnl' => $hasPnl,
+            'has_bs' => $hasBs,
+            'records' => $records,
+        ];
+    }
+
+    /**
+     * Ingest file P&L & Neraca konsolidasi CV Mekar Jaya Perkasa (Unilever) hanya untuk periode aktif file.
+     *
+     * @return array<string, mixed>
+     */
+    public function ingestMjpConsolidatedPlBsFile(string $filePath, ?string $filename = null): array
+    {
+        $this->ensureMemoryLimit();
+        $spreadsheet = IOFactory::load($filePath);
+        $parsed = $this->parseMjpConsolidatedPlBsSpreadsheet($spreadsheet, $filename);
+        $targetPeriod = $parsed['period'];
+        $records = $parsed['records'];
+
+        if (! $targetPeriod || empty($records)) {
+            throw new \InvalidArgumentException('Tidak ada data P&L atau Neraca CV Mekar Jaya Perkasa yang terbaca pada periode aktif.');
+        }
+
+        DB::transaction(function () use ($parsed, $targetPeriod, $records): void {
+            $buFmcg = GlobalBusinessUnit::firstOrCreate(
+                ['code' => 'fmcg'],
+                [
+                    'name' => 'Unilever',
+                    'description' => 'Unilever (CV Mekar Jaya Perkasa).',
+                    'data_source' => 'excel',
+                    'is_active' => true,
+                ]
+            );
+
+            $entMjp = GlobalEntity::firstOrCreate(
+                ['code' => 'MJP'],
+                [
+                    'business_unit_id' => $buFmcg->id,
+                    'name' => 'CV Mekar Jaya Perkasa (IC / Gabungan)',
+                    'location' => 'Head Office',
+                    'is_active' => true,
+                ]
+            );
+            if (! $entMjp->is_active) {
+                $entMjp->update(['is_active' => true]);
+            }
+
+            if ($parsed['has_pnl']) {
+                GlobalFinancialRecord::query()
+                    ->where('business_unit_code', 'fmcg')
+                    ->whereDate('period', $targetPeriod)
+                    ->where('report_type', 'pnl')
+                    ->delete();
+            }
+
+            if ($parsed['has_bs']) {
+                GlobalFinancialRecord::query()
+                    ->where('business_unit_code', 'fmcg')
+                    ->whereDate('period', $targetPeriod)
+                    ->where('report_type', 'balance_sheet')
+                    ->delete();
+            }
+
+            foreach (array_chunk($records, 500) as $chunk) {
+                GlobalFinancialRecord::insert($chunk);
+            }
+        });
+
+        return [
+            'success' => true,
+            'business_unit' => 'fmcg',
+            'records_inserted' => count($records),
+            'periods_count' => 1,
+            'periods' => [$targetPeriod],
+            'units_processed' => [
+                'fmcg' => [
+                    'records_inserted' => count($records),
+                    'period' => $targetPeriod,
                 ],
             ],
         ];
