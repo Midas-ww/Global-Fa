@@ -570,7 +570,10 @@ class GlobalFinanceController extends Controller
                 $res = $service->ingestUnifiedFile($fullPath, $filename, $overwrite);
                 $msg = $res['summary'] ?? "Satu Pintu: Berhasil mengimpor {$res['records_inserted']} data transaksi dari berkas gabungan multi-unit.";
             } elseif ($type === 'ferdinand_satu_pintu') {
-                if ($detectedType === 'fmcg_bs') {
+                if ($detectedType === 'fmcg_mjp_pl_bs') {
+                    $res = $service->ingestMjpConsolidatedPlBsFile($fullPath, $filename);
+                    $msg = "Ferdinand — Unilever: Berhasil mengimpor {$res['records_inserted']} data P&L & Neraca Konsolidasi CV MJP.";
+                } elseif ($detectedType === 'fmcg_bs') {
                     $res = $service->ingestFmcgBalanceSheetFile($fullPath, $filename);
                     $msg = "Ferdinand — Unilever: Berhasil mengimpor {$res['records_inserted']} data Neraca Konsolidasi CV MJP ({$res['periods_count']} periode).";
                 } elseif ($detectedType === 'fmcg') {
@@ -594,7 +597,10 @@ class GlobalFinanceController extends Controller
                 $unitName = GlobalBusinessUnit::where('code', $type)->value('name') ?? strtoupper($type);
                 $msg = "{$unitName}: Berhasil mengimpor {$res['records_inserted']} data transaksi via Template Universal Holding.";
             } elseif ($type === 'fmcg') {
-                if (($detected['type'] ?? '') === 'fmcg_bs') {
+                if (($detected['type'] ?? '') === 'fmcg_mjp_pl_bs') {
+                    $res = $service->ingestMjpConsolidatedPlBsFile($fullPath, $filename);
+                    $msg = "Unilever: Berhasil mengimpor {$res['records_inserted']} data P&L & Neraca Konsolidasi CV Mekar Jaya Perkasa.";
+                } elseif (($detected['type'] ?? '') === 'fmcg_bs') {
                     $res = $service->ingestFmcgBalanceSheetFile($fullPath, $filename);
                     $msg = "Unilever: Berhasil mengimpor {$res['records_inserted']} data Neraca Konsolidasi CV Mekar Jaya Perkasa ({$res['periods_count']} periode).";
                 } else {

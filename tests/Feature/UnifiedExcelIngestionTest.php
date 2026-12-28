@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\GlobalBusinessUnit;
+use App\Models\GlobalEntity;
 use App\Models\GlobalFinancialRecord;
 use App\Models\User;
 use App\Services\GlobalFinance\ExcelIngestionService;
@@ -1033,5 +1034,221 @@ class UnifiedExcelIngestionTest extends TestCase
         } finally {
             @unlink($tempPath);
         }
+    }
+
+    public function test_it_detects_previews_and_ingests_consolidated_cv_mjp_pl_bs_file(): void
+    {
+        $buFmcg = GlobalBusinessUnit::where('code', 'fmcg')->firstOrFail();
+        $depo = GlobalEntity::firstOrCreate(
+            ['code' => 'BMG'],
+            ['business_unit_id' => $buFmcg->id, 'name' => 'Depo Banyumas (BMG)', 'is_active' => true]
+        );
+
+        // Pastikan histori bulan sebelumnya tidak terhapus saat revisi Oktober di-upload
+        GlobalFinancialRecord::insert([
+            'business_unit_code' => 'fmcg',
+            'entity_code' => $depo->code,
+            'period' => '2026-09-01',
+            'report_type' => 'pnl',
+            'category' => 'revenue',
+            'account_code' => '4000-01-001',
+            'account_name' => 'Penjualan',
+            'amount' => 1000000,
+            'status' => 'final',
+            'source_type' => 'excel_upload',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $spreadsheet = new Spreadsheet;
+        $pl = $spreadsheet->getActiveSheet();
+        $pl->setTitle('PL');
+        $pl->setCellValue('B1', 'CV Mekar Jaya Perkasa');
+        $pl->setCellValue('B2', 'Income Statement');
+        $pl->setCellValue('B3', 'Year 2026');
+        $pl->setCellValue('A5', 'Account No');
+        $pl->setCellValue('B5', 'Account Name');
+        $pl->setCellValue('C5', 46266); // 2026-09-01
+        $pl->setCellValue('D5', 46296); // 2026-10-01
+        $pl->setCellValue('E5', 'Year 2026 Total');
+
+        $pl->setCellValue('B6', 'Revenue');
+        $pl->setCellValue('A7', '4000-01-001');
+        $pl->setCellValue('B7', 'Penjualan');
+        $pl->setCellValue('C7', 2000000);
+        $pl->setCellValue('D7', 3000000);
+        $pl->setCellValue('E7', 5000000);
+        $pl->setCellValue('B8', 'Total Revenue');
+        $pl->setCellValue('D8', 3000000);
+
+        $pl->setCellValue('B9', 'Cost of Good Sold');
+        $pl->setCellValue('A10', '5000-001');
+        $pl->setCellValue('B10', 'Harga Pokok Penjualan');
+        $pl->setCellValue('D10', 2200000);
+        $pl->setCellValue('B11', 'Total Cost of Good Sold');
+        $pl->setCellValue('D11', 2200000);
+
+        $pl->setCellValue('B12', 'Operational Cost');
+        $pl->setCellValue('A13', '6000-01-001');
+        $pl->setCellValue('B13', 'Biaya gaji');
+        $pl->setCellValue('D13', 300000);
+        $pl->setCellValue('B14', 'Total Operational Cost');
+        $pl->setCellValue('D14', 300000);
+
+        $pl->setCellValue('B15', 'Other Income');
+        $pl->setCellValue('A16', '9000-001');
+        $pl->setCellValue('B16', 'Pendapatan atas bunga bank');
+        $pl->setCellValue('D16', 50000);
+        $pl->setCellValue('A17', '6000-02-033');
+        $pl->setCellValue('B17', 'Adjustment audit lebih/(kurang) inventory');
+        $pl->setCellValue('D17', -10000);
+        $pl->setCellValue('B18', 'Total Other Income');
+        $pl->setCellValue('D18', 40000);
+
+        $pl->setCellValue('B19', 'Other Expenses');
+        $pl->setCellValue('A20', '8000-004');
+        $pl->setCellValue('B20', 'Biaya Bunga Kpd Owner');
+        $pl->setCellValue('D20', 15000);
+        $pl->setCellValue('B21', 'Total Other Income');
+        $pl->setCellValue('D21', 15000);
+
+        $bs = $spreadsheet->createSheet();
+        $bs->setTitle('BS');
+        $bs->setCellValue('A1', 'CV Mekar Jaya Perkasa');
+        $bs->setCellValue('A2', 'Balance Sheet');
+        $bs->setCellValue('A3', 'Untuk Periode yang Berakhir 31 October 2026');
+        $bs->setCellValue('A4', 'Aktiva');
+        $bs->setCellValue('F4', 'Passiva');
+        $bs->setCellValue('A6', 'A.3');
+        $bs->setCellValue('B6', 'Kas Di Bank');
+        $bs->setCellValue('D6', 1000000);
+        $bs->setCellValue('F6', 'E');
+        $bs->setCellValue('G6', 'Hutang Dagang');
+        $bs->setCellValue('I6', 400000);
+        $bs->setCellValue('F7', 'I');
+        $bs->setCellValue('G7', 'Equities');
+        $bs->setCellValue('G8', 'Current year income (nett)');
+        $bs->setCellValue('I8', 525000);
+        $bs->setCellValue('G9', 'Retained Earning');
+        $bs->setCellValue('I9', 74999.50);
+        $bs->setCellValue('D10', 1000000);
+        $bs->setCellValue('I10', 999999.50);
+
+        $tempPath = tempnam(sys_get_temp_dir(), 'mjp_pl_bs_').'.xlsx';
+        (new Xlsx($spreadsheet))->save($tempPath);
+
+        try {
+            $service = new ExcelIngestionService;
+            $detected = $service->detectFileType($tempPath);
+            $this->assertSame('fmcg_mjp_pl_bs', $detected['type']);
+
+            $previewFmcg = $service->previewFile($tempPath, 'fmcg', 'PL & BS MJP Oct 26 Revisi.xlsx');
+            $this->assertTrue($previewFmcg['can_import']);
+            $this->assertSame(['2026-10-01'], $previewFmcg['summary']['periods']);
+            $this->assertEqualsWithDelta(3000000.0, $previewFmcg['summary']['total_revenue_latest'], 0.01);
+
+            $previewFerdinand = $service->previewFile($tempPath, 'ferdinand_satu_pintu', 'PL & BS MJP Oct 26 Revisi.xlsx');
+            $this->assertTrue($previewFerdinand['can_import']);
+
+            $user = User::factory()->create(['email' => 'superadmin@mjg.com']);
+            $uploaded = new UploadedFile(
+                $tempPath,
+                'PL & BS MJP Oct 26 Revisi.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+
+            $response = $this->actingAs($user)->post(route('finance.sync.excel'), [
+                'type' => 'fmcg',
+                'file' => $uploaded,
+            ]);
+            $response->assertSessionHasNoErrors();
+            $response->assertSessionHas('success');
+
+            // Data September per-depo tetap terjaga
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'fmcg',
+                'entity_code' => 'BMG',
+                'period' => '2026-09-01',
+                'amount' => 1000000,
+            ]);
+
+            // 6000-02-033 di bawah section Other Income masuk kategori other_income
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'fmcg',
+                'entity_code' => 'MJP',
+                'period' => '2026-10-01',
+                'account_code' => '6000-02-033',
+                'category' => 'other_income',
+                'amount' => -10000,
+            ]);
+
+            // Retained Earning otomatis diseimbangkan (+0.50) agar total aktiva = total pasiva
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'fmcg',
+                'entity_code' => 'MJP',
+                'period' => '2026-10-01',
+                'report_type' => 'balance_sheet',
+                'account_name' => 'Retained Earning',
+                'amount' => 75000,
+            ]);
+
+            $this->assertDatabaseHas('global_ingestion_logs', [
+                'business_unit_code' => 'fmcg',
+                'filename' => 'PL & BS MJP Oct 26 Revisi.xlsx',
+                'status' => 'success',
+            ]);
+        } finally {
+            @unlink($tempPath);
+        }
+    }
+
+    public function test_it_ingests_real_pl_bs_mjp_oct_26_revisi_file_accurately(): void
+    {
+        $realPath = 'D:/Excel Global Fa/ABC & CCOD MJSM/PL & BS MJP Oct 26 Revisi.xlsx';
+        if (! file_exists($realPath)) {
+            $this->markTestSkipped("Test file not found at {$realPath}");
+        }
+
+        $service = new ExcelIngestionService;
+        $detected = $service->detectFileType($realPath);
+        $this->assertSame('fmcg_mjp_pl_bs', $detected['type']);
+
+        $res = $service->ingestMjpConsolidatedPlBsFile($realPath, 'PL & BS MJP Oct 26 Revisi.xlsx');
+        $this->assertTrue($res['success']);
+        $this->assertSame(['2026-10-01'], $res['periods']);
+
+        $pnlSums = GlobalFinancialRecord::query()
+            ->where('business_unit_code', 'fmcg')
+            ->where('period', '2026-10-01')
+            ->where('report_type', 'pnl')
+            ->selectRaw('category, SUM(amount) as total')
+            ->groupBy('category')
+            ->pluck('total', 'category');
+
+        $this->assertEqualsWithDelta(30870454109.50, (float) ($pnlSums['revenue'] ?? 0), 1.0);
+        $this->assertEqualsWithDelta(28466062792.67, (float) ($pnlSums['cogs'] ?? 0), 1.0);
+        $this->assertEqualsWithDelta(2059935466.49, (float) ($pnlSums['opex'] ?? 0), 1.0);
+        $this->assertEqualsWithDelta(7063079.20, (float) ($pnlSums['other_income'] ?? 0), 1.0);
+        $this->assertEqualsWithDelta(15128771.70, (float) ($pnlSums['other_expense'] ?? 0), 1.0);
+
+        $netProfit = (float) ($pnlSums['revenue'] ?? 0)
+            - (float) ($pnlSums['cogs'] ?? 0)
+            - (float) ($pnlSums['opex'] ?? 0)
+            + (float) ($pnlSums['other_income'] ?? 0)
+            - (float) ($pnlSums['other_expense'] ?? 0);
+        $this->assertEqualsWithDelta(336390157.84, $netProfit, 1.0);
+
+        $bsSums = GlobalFinancialRecord::query()
+            ->where('business_unit_code', 'fmcg')
+            ->where('period', '2026-10-01')
+            ->where('report_type', 'balance_sheet')
+            ->selectRaw('category, SUM(amount) as total')
+            ->groupBy('category')
+            ->pluck('total', 'category');
+
+        $diff = (float) ($bsSums['asset'] ?? 0) - ((float) ($bsSums['liability'] ?? 0) + (float) ($bsSums['equity'] ?? 0));
+        $this->assertEqualsWithDelta(0.0, $diff, 0.01);
     }
 }
