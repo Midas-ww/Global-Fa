@@ -24,17 +24,16 @@ class SsoCallbackController extends Controller
             return redirect()->route('login')->with('error', 'Parameter SSO tidak lengkap.');
         }
 
-        $secret = config('services.sso.secret', env('SSO_SECRET', 'mekarjaya_sso_secret'));
-        $expectedSignature = hash_hmac('sha256', (string) $token, (string) $secret);
-
-        if (! hash_equals($expectedSignature, (string) $signature)) {
-            // Coba fallback secret
-            $fallbackSecret = 'mekarjaya_superapp_spbu_sso_secret_key_2026';
-            $globalSecret = 'mekarjaya_superapp_global_finance_secret_2026';
-            if (! hash_equals(hash_hmac('sha256', (string) $token, $fallbackSecret), (string) $signature) &&
-                ! hash_equals(hash_hmac('sha256', (string) $token, $globalSecret), (string) $signature)) {
-                return redirect()->route('login')->with('error', 'Tanda tangan SSO tidak valid.');
+        $validSignature = false;
+        foreach ($this->resolveCandidateSecrets() as $secret) {
+            if (hash_equals(hash_hmac('sha256', (string) $token, $secret), (string) $signature)) {
+                $validSignature = true;
+                break;
             }
+        }
+
+        if (! $validSignature) {
+            return redirect()->route('login')->with('error', 'Tanda tangan SSO tidak valid.');
         }
 
         try {
@@ -61,6 +60,7 @@ class SsoCallbackController extends Controller
         );
 
         Auth::login($user, true);
+        $request->session()->regenerate();
 
         session([
             'sso_user' => $payload,
@@ -184,9 +184,52 @@ class SsoCallbackController extends Controller
         ];
 
         $encodedToken = base64_encode(json_encode($payload, JSON_THROW_ON_ERROR));
-        $secret = config('services.mkj_superapp.secret', env('SSO_SECRET', 'mekarjaya_sso_secret'));
+        $secret = $this->resolveCandidateSecrets()[0] ?? 'mekarjaya_sso_secret';
         $signature = hash_hmac('sha256', $encodedToken, $secret);
 
         return redirect()->away("{$portalUrl}/sso/callback?token={$encodedToken}&signature={$signature}&target=portal");
+    }
+
+    /**
+     * Kumpulkan daftar kandidat SSO secret dari config/.env dan database portal pusat mekarjaya_db.
+     *
+     * @return list<string>
+     */
+    protected function resolveCandidateSecrets(): array
+    {
+        $secrets = [];
+
+        if (! app()->environment('testing')) {
+            try {
+                $dbSecret = DB::connection('mysql')
+                    ->table('mekarjaya_db.apps')
+                    ->where('code', 'global-fa')
+                    ->where('is_active', true)
+                    ->value('sso_secret');
+
+                if (is_string($dbSecret) && trim($dbSecret) !== '') {
+                    $secrets[] = trim($dbSecret);
+                }
+            } catch (\Throwable) {
+                // Abaikan jika mekarjaya_db tidak dapat diakses
+            }
+        }
+
+        $configured = [
+            (string) (config('services.sso.secret') ?? ''),
+            (string) (config('services.mkj_superapp.secret') ?? ''),
+            'mekarjaya_sso_secret',
+            'mekarjaya_superapp_spbu_sso_secret_key_2026',
+            'mekarjaya_superapp_global_finance_secret_2026',
+        ];
+
+        foreach ($configured as $item) {
+            $trimmed = trim($item);
+            if ($trimmed !== '') {
+                $secrets[] = $trimmed;
+            }
+        }
+
+        return array_values(array_unique($secrets));
     }
 }
