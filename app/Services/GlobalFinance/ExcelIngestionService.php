@@ -253,7 +253,7 @@ class ExcelIngestionService
             if ($s === 'BS' || str_contains($s, 'BS ') || str_contains($s, ' BS')) {
                 $hasBsSheets = true;
             }
-            if (preg_match('/^PL\s+DEPO\b/', $s) === 1) {
+            if ($this->isMjsmPnlSheetTitle($s)) {
                 $hasPlDepoSheet = true;
             }
         }
@@ -651,34 +651,7 @@ class ExcelIngestionService
 
             // Kasus 0: File Gabungan Konsolidasi Multi-Unit (MJP, MJS, MJX)
             if ($type === 'unified_multi_unit') {
-                $units = [];
-                foreach ($sheets as $sName) {
-                    $u = strtoupper($sName);
-                    if (str_contains($u, 'MJP')) {
-                        $units['fmcg'] = 'Unilever (CV Mekar Jaya Perkasa)';
-                    }
-                    if (str_contains($u, 'MJS') && ! str_contains($u, 'MJSM')) {
-                        $units['aqua'] = 'AQUA (CV Mekar Jaya Sentosa)';
-                    }
-                    if (str_contains($u, 'MJX')) {
-                        $units['xtrans'] = 'Xtrans (PT Mekar Jaya Xtrans Jaya)';
-                    }
-                }
-
-                return [
-                    'detected_mode' => 'Laporan Gabungan Konsolidasi Multi-Unit',
-                    'periods' => ['2026-10-01'],
-                    'periods_count' => 1,
-                    'latest_period' => '2026-10-01',
-                    'latest_period_formatted' => 'Oktober 2026',
-                    'estimated_records' => 525,
-                    'sample_rows' => [
-                        ['category' => 'Unilever (MJP)', 'code' => '10 Depo', 'name' => 'Laba Rugi 10 Depo + Neraca CV MJP', 'amount' => 'Rp 57,53 M'],
-                        ['category' => 'AQUA (MJS)', 'code' => '24 Depo', 'name' => 'Laba Rugi 24 Depo + Neraca CV MJS', 'amount' => 'Rp 430,56 M'],
-                        ['category' => 'Xtrans (MJX)', 'code' => '160+ Armada', 'name' => 'Laba Rugi Armada + Neraca PT MJX', 'amount' => 'Rp 70,33 M'],
-                    ],
-                    'total_revenue_latest' => null,
-                ];
+                return $this->extractUnifiedMultiUnitPreviewSummary($spreadsheet, $sheets);
             }
 
             // Kasus 0b: Format PL & BS Konsolidasi CV Mekar Jaya Perkasa (Sheet PL + BS)
@@ -1790,7 +1763,7 @@ class ExcelIngestionService
             }
             $upperTitle = strtoupper(trim($sheetTitle));
 
-            if (preg_match('/^PL\s+DEPO\b/i', $upperTitle) === 1) {
+            if ($this->isMjsmPnlSheetTitle($upperTitle)) {
                 $processedSheets[$sheetTitle] = true;
                 $period = $this->resolveMjsmSheetPeriod($sheet, $sheetTitle);
                 if (! $period) {
@@ -1860,7 +1833,7 @@ class ExcelIngestionService
             $title = $sheet->getTitle();
             $upperTitle = strtoupper(trim($title));
 
-            if (preg_match('/^PL\s+DEPO\b/i', $upperTitle) === 1) {
+            if ($this->isMjsmPnlSheetTitle($upperTitle)) {
                 $p = $this->resolveMjsmSheetPeriod($sheet, $title);
                 if ($p) {
                     $periods[] = $p;
@@ -2237,6 +2210,153 @@ class ExcelIngestionService
         }
 
         return 0;
+    }
+
+    /**
+     * Cek apakah nama sheet merupakan lembar P&L PT MJSM (format PL DEPO ... maupun PL MJSM + CCOD ...).
+     */
+    protected function isMjsmPnlSheetTitle(string $upperTitle): bool
+    {
+        return preg_match('/^PL\s+(?:DEPO|MJSM)\b/i', trim($upperTitle)) === 1;
+    }
+
+    /**
+     * Ekstrak ringkasan pratinjau dinamis untuk workbook gabungan multi-unit (MJP, MJS, MJX).
+     *
+     * @param  array<int, string>  $sheets
+     * @return array<string, mixed>
+     */
+    protected function extractUnifiedMultiUnitPreviewSummary(Spreadsheet $spreadsheet, array $sheets): array
+    {
+        $periods = [];
+        $sampleRows = [];
+        $totalRevenueLatest = 0.0;
+        $estimatedRecords = 0;
+
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $title = $sheet->getTitle();
+            $upper = strtoupper($title);
+            $period = $this->extractPeriodFromSheetOrHeader($title);
+            if (! $period && str_contains($upper, 'MJX') && str_contains($upper, 'PL')) {
+                $period = $this->extractPeriodFromSheetOrHeader((string) $this->getSafeCalculatedValue($sheet->getCell('D3')));
+            }
+            if (! $period && str_contains($upper, 'BS')) {
+                $period = $this->extractPeriodFromSheetOrHeader((string) $this->getSafeCalculatedValue($sheet->getCell('A3')));
+            }
+            if ($period) {
+                $periods[] = $period;
+            }
+
+            if (str_contains($upper, 'MJP') && (str_contains($upper, 'PL') || str_contains($upper, 'DEPO'))) {
+                $rev = 0.0;
+                for ($r = 8; $r <= 18; $r++) {
+                    $code = trim((string) $this->getSafeCalculatedValue($sheet->getCell("A{$r}")));
+                    if (str_starts_with($code, '4')) {
+                        for ($c = 9; $c <= 17; $c++) {
+                            $colLetter = Coordinate::stringFromColumnIndex($c);
+                            $val = $this->getSafeCalculatedValue($sheet->getCell("{$colLetter}{$r}"));
+                            if (is_numeric($val)) {
+                                $rev += (float) $val;
+                            }
+                        }
+                    }
+                }
+                $totalRevenueLatest += $rev;
+                $estimatedRecords += 320;
+                $sampleRows[] = [
+                    'code' => 'MJP',
+                    'name' => "Unilever — {$title} (Laba Rugi per Depo)",
+                    'amount' => round($rev, 2),
+                    'formatted_amount' => 'Rp '.number_format($rev, 0, ',', '.'),
+                ];
+            } elseif (str_contains($upper, 'MJS') && ! str_contains($upper, 'MJSM') && str_contains($upper, 'PL')) {
+                $rev = 0.0;
+                for ($r = 8; $r <= 25; $r++) {
+                    $code = trim((string) $this->getSafeCalculatedValue($sheet->getCell("A{$r}")));
+                    if (str_starts_with($code, '4')) {
+                        $val = $this->getSafeCalculatedValue($sheet->getCell("AF{$r}"));
+                        if (is_numeric($val)) {
+                            $rev += (float) $val;
+                        }
+                    }
+                }
+                $totalRevenueLatest += $rev;
+                $estimatedRecords += 107;
+                $sampleRows[] = [
+                    'code' => 'MJS',
+                    'name' => "AQUA — {$title} (Laba Rugi per Depo)",
+                    'amount' => round($rev, 2),
+                    'formatted_amount' => 'Rp '.number_format($rev, 0, ',', '.'),
+                ];
+            } elseif (str_contains($upper, 'MJX') && str_contains($upper, 'PL')) {
+                $startFleetCol = 8;
+                $highestColIndex = Coordinate::columnIndexFromString($sheet->getHighestColumn());
+                $endFleetCol = null;
+                for ($col = $startFleetCol; $col <= $highestColIndex; $col++) {
+                    $colLetter = Coordinate::stringFromColumnIndex($col);
+                    $m5 = strtolower(trim((string) $sheet->getCell("{$colLetter}5")->getValue()));
+                    $m7 = strtolower(trim((string) $sheet->getCell("{$colLetter}7")->getValue()));
+                    $m8 = strtolower(trim((string) $sheet->getCell("{$colLetter}8")->getValue()));
+                    if ($m5 === 'x' || $m7 === 'x' || $m8 === 'x') {
+                        $endFleetCol = $col - 1;
+                        break;
+                    }
+                }
+
+                $rev = 0.0;
+                for ($r = 7; $r <= 30; $r++) {
+                    $code = trim((string) $this->getSafeCalculatedValue($sheet->getCell("A{$r}")));
+                    if (! str_starts_with($code, '4000-')) {
+                        continue;
+                    }
+                    if ($endFleetCol !== null && $endFleetCol >= $startFleetCol) {
+                        for ($col = $startFleetCol; $col <= $endFleetCol; $col++) {
+                            $colLetter = Coordinate::stringFromColumnIndex($col);
+                            $val = $this->getSafeCalculatedValue($sheet->getCell("{$colLetter}{$r}"));
+                            if (is_numeric($val)) {
+                                $rev += (float) $val;
+                            }
+                        }
+                    } else {
+                        $val = $this->getSafeCalculatedValue($sheet->getCell("FM{$r}"));
+                        if (is_numeric($val)) {
+                            $rev += (float) $val;
+                        }
+                    }
+                }
+                $totalRevenueLatest += $rev;
+                $estimatedRecords += 96;
+                $sampleRows[] = [
+                    'code' => 'MJX',
+                    'name' => "Xtrans — {$title} (Laba Rugi Armada)",
+                    'amount' => round($rev, 2),
+                    'formatted_amount' => 'Rp '.number_format($rev, 0, ',', '.'),
+                ];
+            }
+        }
+
+        $uniquePeriods = array_values(array_unique(array_filter($periods)));
+        sort($uniquePeriods);
+        $latestPeriod = ! empty($uniquePeriods) ? end($uniquePeriods) : null;
+        $periodRangeLabel = '-';
+        if (! empty($uniquePeriods)) {
+            $minP = Carbon::parse(min($uniquePeriods))->translatedFormat('F Y');
+            $maxP = Carbon::parse(max($uniquePeriods))->translatedFormat('F Y');
+            $periodRangeLabel = ($minP === $maxP) ? $minP : "{$minP} s.d. {$maxP}";
+        }
+
+        return [
+            'detected_mode' => 'Laporan Gabungan Konsolidasi Multi-Unit',
+            'sheets_count' => count($sheets),
+            'periods' => $uniquePeriods,
+            'periods_count' => count($uniquePeriods),
+            'period_range' => $periodRangeLabel,
+            'latest_period' => $latestPeriod ? Carbon::parse($latestPeriod)->translatedFormat('F Y') : '-',
+            'estimated_records' => $estimatedRecords > 0 ? $estimatedRecords : 525,
+            'total_revenue_latest' => $totalRevenueLatest,
+            'total_revenue_formatted' => $totalRevenueLatest > 0 ? 'Rp '.number_format($totalRevenueLatest, 0, ',', '.') : '-',
+            'sample_rows' => $sampleRows,
+        ];
     }
 
     /**
@@ -3643,7 +3763,7 @@ class ExcelIngestionService
                 if (str_contains($s, 'CCOD')) {
                     $hasCcodSheets = true;
                 }
-                if (preg_match('/^PL\s+DEPO\b/', $s) === 1) {
+                if ($this->isMjsmPnlSheetTitle($s)) {
                     $hasPlDepoSheet = true;
                 }
             }
