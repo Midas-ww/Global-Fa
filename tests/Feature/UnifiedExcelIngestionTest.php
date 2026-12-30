@@ -1251,4 +1251,177 @@ class UnifiedExcelIngestionTest extends TestCase
         $diff = (float) ($bsSums['asset'] ?? 0) - ((float) ($bsSums['liability'] ?? 0) + (float) ($bsSums['equity'] ?? 0));
         $this->assertEqualsWithDelta(0.0, $diff, 0.01);
     }
+
+    public function test_it_detects_previews_and_ingests_mjsm_ccod_nov_style_sheets(): void
+    {
+        $spreadsheet = new Spreadsheet;
+        $pl = $spreadsheet->getActiveSheet();
+        $pl->setTitle('PL MJSM + CCOD Nov 26');
+        $pl->setCellValue('F1', 'PT. Mekar Jaya Sentosa Multikarya');
+        $pl->setCellValue('F2', 'Profit & Loss Depo');
+        $pl->setCellValue('F3', 'November 2026');
+        $pl->setCellValue('A5', 'GL Account No.');
+        $pl->setCellValue('B5', 'Descriptions');
+        $pl->setCellValue('I6', 'SMG');
+        $pl->setCellValue('J6', 'CCOD PTI');
+        $pl->setCellValue('K6', 'HO');
+        $pl->setCellValue('L6', 'Total');
+
+        $pl->setCellValue('A10', '4000-01-01');
+        $pl->setCellValue('E10', 'Penjualan Reguler');
+        $pl->setCellValue('I10', 1200000000);
+        $pl->setCellValue('J10', 2300000000);
+        $pl->setCellValue('K10', 0);
+
+        $pl->setCellValue('A34', '5000');
+        $pl->setCellValue('E34', 'Distributor Buying Price (COGS)');
+        $pl->setCellValue('I34', 900000000);
+        $pl->setCellValue('J34', 1800000000);
+
+        $pl->setCellValue('E84', 'HO Cost Prorate');
+        $pl->setCellValue('I84', 15000000);
+        $pl->setCellValue('J84', 25000000);
+        $pl->setCellValue('K84', -40000000);
+
+        $bs = $spreadsheet->createSheet();
+        $bs->setTitle('BS MJSM + CCOD Nov 26');
+        $bs->setCellValue('C1', 'PT. MEKAR JAYA SENTOSA MULTIKARYA');
+        $bs->setCellValue('C2', 'BALANCE SHEET');
+        $bs->setCellValue('C3', 'Untuk Periode yang berakhir 30 November 2026');
+        $bs->setCellValue('B6', 'A.1.');
+        $bs->setCellValue('C6', 'Kas Kecil');
+        $bs->setCellValue('D6', 150000000);
+        $bs->setCellValue('G6', 'E.');
+        $bs->setCellValue('H6', 'Hutang Dagang');
+        $bs->setCellValue('I6', 100000000);
+        $bs->setCellValue('G7', 'I.');
+        $bs->setCellValue('H7', 'Modal');
+        $bs->setCellValue('I7', 50000000);
+
+        $tempPath = tempnam(sys_get_temp_dir(), 'mjsm_nov_').'.xlsx';
+        (new Xlsx($spreadsheet))->save($tempPath);
+
+        try {
+            $service = new ExcelIngestionService;
+            $detected = $service->detectFileType($tempPath);
+            $this->assertSame('mjsm_ccod', $detected['type']);
+
+            $preview = $service->previewFile($tempPath, 'ferdinand_satu_pintu', 'PL & BS MJSM+CCOD Nov 26.xlsx');
+            $this->assertTrue($preview['can_import']);
+            $this->assertSame(['2026-11-01'], $preview['summary']['periods']);
+            $this->assertEqualsWithDelta(3500000000.0, $preview['summary']['total_revenue_latest'], 0.01);
+
+            $user = User::factory()->create(['email' => 'superadmin@mjg.com']);
+            $uploaded = new UploadedFile(
+                $tempPath,
+                'PL & BS MJSM+CCOD Nov 26.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                null,
+                true
+            );
+
+            $response = $this->actingAs($user)->post(route('finance.sync.excel'), [
+                'type' => 'ferdinand_satu_pintu',
+                'file' => $uploaded,
+            ]);
+            $response->assertSessionHasNoErrors();
+            $response->assertSessionHas('success');
+
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'ABC_SMG',
+                'period' => '2026-11-01',
+                'account_code' => '4000-01-01',
+                'amount' => 1200000000,
+            ]);
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'ccod',
+                'entity_code' => 'CCOD_PATI',
+                'period' => '2026-11-01',
+                'account_code' => '4000-01-01',
+                'amount' => 2300000000,
+            ]);
+            $this->assertDatabaseHas('global_financial_records', [
+                'business_unit_code' => 'abc',
+                'entity_code' => 'MJSM',
+                'period' => '2026-11-01',
+                'report_type' => 'balance_sheet',
+                'account_code' => '1101',
+                'amount' => 150000000,
+            ]);
+        } finally {
+            @unlink($tempPath);
+        }
+    }
+
+    public function test_it_ingests_real_pl_bs_mjsm_ccod_nov_26_and_previews_unified_nov_26_accurately(): void
+    {
+        $mjsmPath = 'D:/Excel Global Fa/PL & BS MJSM+CCOD Nov 26.xlsx';
+        $unifiedPath = 'D:/Excel Global Fa/PL & BS MJP,MJS,MJX Nov 26.xlsx';
+        if (! file_exists($mjsmPath) || ! file_exists($unifiedPath)) {
+            $this->markTestSkipped('Real Nov 26 files not found in D:/Excel Global Fa.');
+        }
+
+        $service = new ExcelIngestionService;
+
+        // 1. Verifikasi preview dinamis file MJP,MJS,MJX Nov 26 (tidak hardcoded Oktober / NaN)
+        $unifiedPreview = $service->previewFile($unifiedPath, 'ferdinand_satu_pintu', 'PL & BS MJP,MJS,MJX Nov 26.xlsx');
+        $this->assertTrue($unifiedPreview['can_import']);
+        $this->assertSame(['2026-11-01'], $unifiedPreview['summary']['periods']);
+        $this->assertStringContainsString('November 2026', $unifiedPreview['summary']['period_range']);
+        $this->assertNotEmpty($unifiedPreview['summary']['total_revenue_formatted']);
+        $this->assertNotSame('-', $unifiedPreview['summary']['total_revenue_formatted']);
+        foreach ($unifiedPreview['summary']['sample_rows'] as $row) {
+            $this->assertIsNumeric($row['amount']);
+            $this->assertStringStartsWith('Rp ', $row['formatted_amount']);
+        }
+
+        // 2. Verifikasi deteksi, preview, dan ingest file PL & BS MJSM+CCOD Nov 26
+        $detected = $service->detectFileType($mjsmPath);
+        $this->assertSame('mjsm_ccod', $detected['type']);
+
+        $mjsmPreview = $service->previewFile($mjsmPath, 'ferdinand_satu_pintu', 'PL & BS MJSM+CCOD Nov 26.xlsx');
+        $this->assertTrue($mjsmPreview['can_import']);
+        $this->assertSame(['2026-11-01'], $mjsmPreview['summary']['periods']);
+        $this->assertEqualsWithDelta(41000251064.10, (float) $mjsmPreview['summary']['total_revenue_latest'], 5.0);
+
+        $res = $service->ingestMjsmCcodFile($mjsmPath, 'PL & BS MJSM+CCOD Nov 26.xlsx');
+        $this->assertTrue($res['success']);
+        $this->assertSame(['2026-11-01'], $res['periods']);
+
+        $pnlSums = GlobalFinancialRecord::query()
+            ->whereIn('business_unit_code', ['abc', 'ccod'])
+            ->where('period', '2026-11-01')
+            ->where('report_type', 'pnl')
+            ->selectRaw('category, SUM(amount) as total')
+            ->groupBy('category')
+            ->pluck('total', 'category');
+
+        $rev = (float) ($pnlSums['revenue'] ?? 0);
+        $cogs = (float) ($pnlSums['cogs'] ?? 0);
+        $opex = (float) ($pnlSums['opex'] ?? 0);
+        $othInc = (float) ($pnlSums['other_income'] ?? 0);
+        $othExp = (float) ($pnlSums['other_expense'] ?? 0);
+        $net = $rev - $cogs - $opex + $othInc - $othExp;
+
+        $this->assertEqualsWithDelta(41000251064.10, $rev, 5.0);
+        $this->assertEqualsWithDelta(37160512828.23, $cogs, 5.0);
+        $this->assertEqualsWithDelta(3739051649.88, $opex, 5.0);
+        $this->assertEqualsWithDelta(280412928.14, $othInc, 5.0);
+        $this->assertEqualsWithDelta(389260.78, $othExp, 5.0);
+        $this->assertEqualsWithDelta(380710253.35, $net, 5.0);
+
+        $bsSums = GlobalFinancialRecord::query()
+            ->where('business_unit_code', 'abc')
+            ->where('entity_code', 'MJSM')
+            ->where('period', '2026-11-01')
+            ->where('report_type', 'balance_sheet')
+            ->selectRaw('category, SUM(amount) as total')
+            ->groupBy('category')
+            ->pluck('total', 'category');
+
+        $this->assertEqualsWithDelta(87893614413.85, (float) ($bsSums['asset'] ?? 0), 5.0);
+        $diff = (float) ($bsSums['asset'] ?? 0) - ((float) ($bsSums['liability'] ?? 0) + (float) ($bsSums['equity'] ?? 0));
+        $this->assertLessThan(10.0, abs($diff));
+    }
 }
